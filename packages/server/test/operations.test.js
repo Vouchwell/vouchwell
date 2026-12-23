@@ -52,6 +52,22 @@ function setup(config = {}) {
 
 // ── settings ─────────────────────────────────────────────────────────────
 
+test('bootstrap shows the admin password only when it made one', () => {
+  const bootstrap = (/** @type {Record<string, string>} */ env) => {
+    const res = spawnSync(process.execPath, ['--no-warnings', BIN, 'bootstrap'], {
+      env: { ...process.env, VOUCHWELL_ADMIN_PASSWORD: '', ...env, VOUCHWELL_DB: path.join(temp(), 'hub.db') }, encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout + res.stderr;
+  };
+  // Chosen by the operator: this output is often a container's log.
+  const chosen = bootstrap({ VOUCHWELL_ADMIN_PASSWORD: 'correct-horse-battery' });
+  assert.doesNotMatch(chosen, /correct-horse/);
+  assert.match(chosen, /password .*VOUCHWELL_ADMIN_PASSWORD/);
+  // Set but empty is not a password: one is made, and shown this once.
+  assert.match(bootstrap({}), /password\s+(\x1b\[\d+m)?[\w-]{12}/);
+});
+
 test('a numeric setting that is not a number is an error, naming it', () => {
   assert.equal(numberFrom('X', { fallback: 6, env: {} }), 6);
   assert.equal(numberFrom('X', { fallback: 6, env: { X: ' ' } }), 6);

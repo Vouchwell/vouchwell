@@ -134,7 +134,7 @@ def _acquire(file: str) -> None:
     deadline = time.monotonic() + wait
     while True:
         try:
-            fd = os.open(file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+            f = open(file, "x", encoding="ascii")
         except FileExistsError:
             if _abandoned(file):
                 _remove(file)
@@ -144,7 +144,7 @@ def _acquire(file: str) -> None:
             if os.name != "nt":
                 raise
         else:
-            with os.fdopen(fd, "w") as f:
+            with f:
                 f.write(str(os.getpid()))
             return
         if time.monotonic() > deadline:
@@ -155,15 +155,23 @@ def _acquire(file: str) -> None:
 # ── files ────────────────────────────────────────────────────────────────
 
 
+def _private(path: str, flags: int) -> int:
+    """An opener for ``open()``: a file it creates is its owner's alone.
+    Without it the umask decides, as for any other file."""
+    return os.open(path, flags, 0o600)
+
+
 def replace_file(p: Path, text: str, private: bool = False) -> None:
     """Replace a file in one step: a reader sees the old one or the new one,
     and a crash leaves one of them, never half."""
     p = Path(os.path.realpath(p))
-    mode = 0o600 if private else (p.stat().st_mode & 0o777 if p.exists() else 0o666)
+    # The mode it already has, unless it is to be private.
+    mode = p.stat().st_mode & 0o777 if p.exists() and not private else None
     tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), mode)
     try:
-        with os.fdopen(fd, "wb") as f:
+        with open(tmp, "wb", opener=_private if private or mode is not None else None) as f:
+            if mode is not None:
+                os.chmod(tmp, mode)
             f.write(text.encode("utf-8"))
             f.flush()
             os.fsync(f.fileno())
@@ -179,7 +187,7 @@ def replace_file(p: Path, text: str, private: bool = False) -> None:
         try:
             os.unlink(tmp)
         except OSError:
-            pass
+            pass  # never made, or already moved into place
         raise
 
 
@@ -187,22 +195,19 @@ def append_line(p: Path, line: str, private: bool = False) -> int:
     """Append one line and force it to disk; returns its size in bytes. What a
     full disk let through of it is taken back off."""
     data = line.encode("utf-8") + b"\n"
-    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600 if private else 0o666)
-    try:
-        before = os.fstat(fd).st_size
+    with open(p, "ab", buffering=0, opener=_private if private else None) as f:
+        before = os.fstat(f.fileno()).st_size
         try:
             view = memoryview(data)
             while view:
-                view = view[os.write(fd, view) :]
-            os.fsync(fd)
+                view = view[f.write(view) :]
+            os.fsync(f.fileno())
         except OSError:
             try:
-                os.ftruncate(fd, before)
+                f.truncate(before)
             except OSError:
                 pass  # `mend_tail` sets it aside before the next write
             raise
-    finally:
-        os.close(fd)
     return len(data)
 
 
@@ -235,8 +240,7 @@ def mend_tail(p: Path, keep: bool = True) -> Optional[int]:
             f.write(b"\n")
             return None
         if not blank and keep:
-            fd = os.open(f"{p}.torn", os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
-            with os.fdopen(fd, "wb") as torn:
+            with open(f"{p}.torn", "ab", opener=_private) as torn:
                 torn.write(fragment + b"\n")
         f.truncate(start)
         return None if blank else len(fragment)
@@ -288,4 +292,4 @@ def ignore_secrets(directory: Path) -> None:
         with open(directory / ".gitignore", "xb") as f:
             f.write(LOG_GITIGNORE.encode("utf-8"))
     except FileExistsError:
-        pass
+        pass  # someone's own, or this one already

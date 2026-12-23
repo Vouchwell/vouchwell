@@ -35,7 +35,7 @@ def test_the_credentials_agents_handle_most_are_recognised():
         "webhook_secret": _fill("whsec_", 32), "google_oauth": _fill("ya29.", 60), "sendgrid_key": f"{_fill('SG.', 22)}.{_fill('', 43)}",
         "digitalocean_token": _fill("dop_v1_", 64, "a1b2c3d4e5f6"), "vault_token": _fill("hvs.", 40),
         "vouchwell_key": f"{_fill('pwk_', 24, 'a1b2c3')}.{_fill('', 32)}",
-        "slack_webhook": f"https://hooks.slack.com/services/T000/B000/{_fill('', 24)}",
+        "slack_webhook": f"https://hooks.slack.com/services/T00000000/B00000000/{_fill('', 24)}",
         "aws_secret_key": f"export AWS_SECRET_ACCESS_KEY={_fill('', 40)}",
         "basic_auth": "Authorization: Basic " + base64.b64encode(b"deploy:hunter2").decode(),
         "url_credentials": "psql postgres://app:hunter2@db.internal/prod",
@@ -46,6 +46,10 @@ def test_the_credentials_agents_handle_most_are_recognised():
         assert "SECRET" not in value["command"] or kind == "aws_secret_key"
     assert redact(f"{begin}\nMC4CAQAwSECRET")[0] == "[redacted:private_key_block]", "cut off, and still a key"
     assert "ter2" not in redact(samples["url_credentials"])[0]
+    # A webhook's host and path are often separate arguments; the path is the secret.
+    for path in ("/services/T0ABC1234/B0ABC1234/", "/workflows/T0ABC1234/A0ABC1234/4012/", "/triggers/T0ABC1234/4012/"):
+        assert [f.type for f in redact({"host": "hooks.slack.com", "path": path + _fill("", 24)})[1]] == ["slack_webhook"]
+    assert redact("/services/TAXATION/returns/annual/statement/of/account")[1] == []
 
 
 def test_the_same_detectors_and_names_as_javascript():

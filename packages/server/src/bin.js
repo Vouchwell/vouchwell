@@ -221,7 +221,9 @@ async function bootstrap() {
   const orgName = process.env.VOUCHWELL_ORG ?? 'Acme';
   const slug = (process.env.VOUCHWELL_ORG_SLUG ?? orgName).toLowerCase().replace(/[^a-z0-9-]+/g, '-');
   const email = process.env.VOUCHWELL_ADMIN_EMAIL ?? 'admin@example.com';
-  const password = process.env.VOUCHWELL_ADMIN_PASSWORD ?? randomBytes(9).toString('base64url');
+  // Shown below only if it was made here. One the operator chose they already
+  // have, and this output ends up in terminals and container logs.
+  const generated = process.env.VOUCHWELL_ADMIN_PASSWORD ? null : randomBytes(9).toString('base64url');
 
   if (hub.store.orgBySlug(slug)) {
     console.error(RED(`  an organization "${slug}" already exists`));
@@ -232,7 +234,7 @@ async function bootstrap() {
 
   const org = hub.store.createOrg({ slug, name: orgName });
   const known = auth.userByEmail(email);
-  const user = known ?? auth.createUser({ email, password });
+  const user = known ?? auth.createUser({ email, password: generated ?? process.env.VOUCHWELL_ADMIN_PASSWORD });
   auth.addMember(org.id, user.id, 'owner');
 
   const agentKey = auth.createKey({
@@ -261,7 +263,8 @@ async function bootstrap() {
   console.error(DIM('  ─────────────────────────────────────────────'));
   console.error(`  org        ${org.slug}  ${DIM(org.id)}`);
   console.error(`  admin      ${email}`);
-  console.error(`  password   ${known ? DIM('unchanged: this account already existed') : B(password)}`);
+  console.error(`  password   ${known ? DIM('unchanged: this account already existed')
+    : generated ? B(generated) : DIM('the one in VOUCHWELL_ADMIN_PASSWORD')}`);
   console.error('');
   console.error(B('  API keys') + DIM('  (shown once — they are not stored in recoverable form)'));
   console.error(`  agent      ${CYAN(agentKey.token)}`);

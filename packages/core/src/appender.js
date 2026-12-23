@@ -159,13 +159,13 @@ export class LogAppender {
   _catchUp() {
     const file = path.join(this.dir, ENTRIES);
     mendTail(file);
-    const { size } = fs.statSync(file);
-    if (size === this._state.bytes) return;
-    if (size < this._state.bytes) {
-      throw new Error(`${ENTRIES} in ${this.dir} is shorter than it was: it was truncated or rewritten`);
-    }
     const fd = fs.openSync(file, 'r');
     try {
+      const { size } = fs.fstatSync(fd);
+      if (size === this._state.bytes) return;
+      if (size < this._state.bytes) {
+        throw new Error(`${ENTRIES} in ${this.dir} is shorter than it was: it was truncated or rewritten`);
+      }
       this._state = /** @type {State} */ (consume(fd, { ...this._state, peaks: [...this._state.peaks] }, size, true) ||
         consume(fd, emptyState(), size, false));
     } finally {

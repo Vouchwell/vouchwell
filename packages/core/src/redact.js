@@ -93,7 +93,9 @@ export const DEFAULT_DETECTORS = [
   { type: 'stripe_key', severity: 'secret', pattern: /\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}\b/g },
   { type: 'webhook_secret', severity: 'secret', pattern: /\bwhsec_[A-Za-z0-9+/_-]{20,255}/g },
   { type: 'slack_token', severity: 'secret', pattern: /\bx(?:ox[abeoprs]|app)-[A-Za-z0-9-]{10,}\b/g },
-  { type: 'slack_webhook', severity: 'secret', pattern: /\bhooks\.slack\.com\/services\/[A-Za-z0-9/]{20,255}/g },
+  // By its path, whichever of Slack's hosts it is on: a tool often takes the
+  // host and the path as separate arguments, and the path is the secret.
+  { type: 'slack_webhook', severity: 'secret', pattern: /\/(?:services|workflows|triggers)\/T[A-Z]{0,10}\d[A-Z0-9]{4,20}\/[A-Za-z0-9/]{20,255}/g },
   { type: 'google_api_key', severity: 'secret', pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g },
   { type: 'google_oauth', severity: 'secret', pattern: /\b(?:ya29\.|GOCSPX-)[A-Za-z0-9_-]{20,}/g },
   { type: 'sendgrid_key', severity: 'secret', pattern: /\bSG\.[A-Za-z0-9_-]{16,64}\.[A-Za-z0-9_-]{16,128}/g },

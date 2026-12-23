@@ -56,10 +56,12 @@ What may need a change on your side:
   from an external signer.
 - The terminal approval prompt shows all of a call's arguments, or says how much
   it hides.
+- `vouchwell-hub bootstrap` printed the admin password even when the operator
+  had set it, into whatever keeps a container's output. It prints only one it made.
 
 ### Fixed
 
-- **Every escalation was denied with the key `vouchwell-server bootstrap` makes.**
+- **Every escalation was denied with the key `vouchwell-hub bootstrap` makes.**
   Polling for the decision needed a scope agents are told not to have. An agent
   can now follow the escalations it raised itself.
 - **A crash or full disk halfway through a write made a log unreadable for good.**

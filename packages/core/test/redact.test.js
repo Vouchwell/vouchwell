@@ -41,7 +41,7 @@ test('the credentials agents handle most are recognised', () => {
     webhook_secret: fill('whsec_', 32), google_oauth: fill('ya29.', 60), sendgrid_key: `${fill('SG.', 22)}.${fill('', 43)}`,
     digitalocean_token: fill('dop_v1_', 64, 'a1b2c3d4e5f6'), vault_token: fill('hvs.', 40),
     vouchwell_key: `${fill('pwk_', 24, 'a1b2c3')}.${fill('', 32)}`,
-    slack_webhook: `https://hooks.slack.com/services/T000/B000/${fill('', 24)}`,
+    slack_webhook: `https://hooks.slack.com/services/T00000000/B00000000/${fill('', 24)}`,
     aws_secret_key: `export AWS_SECRET_ACCESS_KEY=${fill('', 40)}`,
     basic_auth: `Authorization: Basic ${Buffer.from('deploy:hunter2').toString('base64')}`,
     url_credentials: 'psql postgres://app:hunter2@db.internal/prod',
@@ -52,6 +52,10 @@ test('the credentials agents handle most are recognised', () => {
     assert.equal(findings[0].severity, 'secret');
     assert.match(value.command, new RegExp(`\\[redacted:${type}`));
   }
+  // A webhook's host and path are often separate arguments; the path is the secret.
+  for (const path of ['/services/T0ABC1234/B0ABC1234/', '/workflows/T0ABC1234/A0ABC1234/4012/', '/triggers/T0ABC1234/4012/']) {
+    assert.deepEqual(redact({ host: 'hooks.slack.com', path: path + fill('', 24) }).findings.map((f) => f.type), ['slack_webhook'], path);
+  }
   // The last four characters of a short password are half of it.
   assert.doesNotMatch(redact(samples.url_credentials).value, /ter2/);
 });
@@ -59,7 +63,7 @@ test('the credentials agents handle most are recognised', () => {
 test('text that only resembles a credential is left alone', () => {
   for (const s of [
     'git clone git@github.com:org/repo.git', 'https://example.com:8443/path', 'see http://localhost:3000/a@b',
-    'Basic Understanding of trees', 'npm_config_registry=https://registry.npmjs.org', 'ssh://git@host/repo',
+    'Basic Understanding of trees', '/services/TAXATION/returns/annual/statement/of/account', 'npm_config_registry=https://registry.npmjs.org', 'ssh://git@host/repo',
   ]) assert.deepEqual(redact(s).findings.filter((f) => f.severity !== 'pii'), [], s);
 });
 

@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from vouchwell import ProofLog, Recorder, cosign, generate_identity, sign_checkpoint, verify_bundle
-from vouchwell.files import append_line, mend_tail, read_rows, writer_lock
+from vouchwell.files import append_line, mend_tail, read_rows, replace_file, writer_lock
 
 ROOT = Path(__file__).resolve().parents[3]
 CORE = (ROOT / "packages" / "core" / "src" / "index.js").as_uri()
@@ -139,6 +139,26 @@ def test_mending_and_reading_rows(tmp_path):
     f.write_bytes(b"broken\n{}\n")
     with pytest.raises(ValueError, match="line 1 is not valid JSON"):
         read_rows(f)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+def test_private_files_are_their_owners_and_the_umask_decides_the_rest(tmp_path):
+    def mode(p):
+        return p.stat().st_mode & 0o777
+
+    old = os.umask(0o027)
+    try:
+        append_line(tmp_path / "entries", "1")
+        append_line(tmp_path / "salts", "1", private=True)
+        replace_file(tmp_path / "keyring", "{}")
+        replace_file(tmp_path / "key", "k", private=True)
+        assert [mode(tmp_path / n) for n in ("entries", "keyring", "salts", "key")] == [0o640, 0o640, 0o600, 0o600]
+        # Replacing a file keeps the mode someone gave it.
+        (tmp_path / "keyring").chmod(0o664)
+        replace_file(tmp_path / "keyring", "{}")
+        assert mode(tmp_path / "keyring") == 0o664
+    finally:
+        os.umask(old)
 
 
 def test_a_log_that_lost_its_config_is_never_written_over(tmp_path):

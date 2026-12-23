@@ -88,7 +88,9 @@ DEFAULT_DETECTORS: list[Detector] = [
     Detector("stripe_key", "secret", _p(r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}\b")),
     Detector("webhook_secret", "secret", _p(r"\bwhsec_[A-Za-z0-9+/_-]{20,255}")),
     Detector("slack_token", "secret", _p(r"\bx(?:ox[abeoprs]|app)-[A-Za-z0-9-]{10,}\b")),
-    Detector("slack_webhook", "secret", _p(r"\bhooks\.slack\.com/services/[A-Za-z0-9/]{20,255}")),
+    # By its path, whichever of Slack's hosts it is on: a tool often takes the
+    # host and the path as separate arguments, and the path is the secret.
+    Detector("slack_webhook", "secret", _p(r"/(?:services|workflows|triggers)/T[A-Z]{0,10}\d[A-Z0-9]{4,20}/[A-Za-z0-9/]{20,255}")),
     Detector("google_api_key", "secret", _p(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     Detector("google_oauth", "secret", _p(r"\b(?:ya29\.|GOCSPX-)[A-Za-z0-9_-]{20,}")),
     Detector("sendgrid_key", "secret", _p(r"\bSG\.[A-Za-z0-9_-]{16,64}\.[A-Za-z0-9_-]{16,128}")),

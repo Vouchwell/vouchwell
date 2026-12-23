@@ -56,7 +56,8 @@ server** with a domain, automatic HTTPS and a hardened setup, use `deploy/`:
 > --name witness`, `vw cosign --remote witness`) was run by hand against both
 > containers, through to `vw check --witnesses 1` on the resulting bundle.
 
-`bootstrap` prints an admin password and two API keys, once:
+`bootstrap` prints an admin password (unless you set `VOUCHWELL_ADMIN_PASSWORD`)
+and two API keys, once:
 
 ```
   org        acme  org_c8139b3e88ae61b955f1d961
