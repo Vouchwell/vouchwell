@@ -61,6 +61,7 @@ export {
 export { ProofLog, verifyBundle, consistencyFor } from './log.js';
 export { LogAppender } from './appender.js';
 export { withLock, lockIsBusy } from './lock.js';
+export { ignoreSecrets } from './files.js';
 export { Policy, History, parseWindow, globMatch } from './policy.js';
 export { regexProblem } from './safe-regex.js';
 export { redact, hasSecrets, DEFAULT_DETECTORS } from './redact.js';

@@ -3,9 +3,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { ProofLog, Policy, verifyBundle, witnessCheckpoint } from '@vouchwell/core';
 import { RemoteSink, fetchPolicy, trimSlashes } from '@vouchwell/proxy/remote';
-import { c, out, ok, bad, warn, info, heading, kv, table } from './ui.js';
-import { witnessKeysFrom } from './witness-keys.js';
-import { LOG_DIR, POLICY_FILE, credentialsToRead } from './legacy-paths.js';
+import { c, plain, out, ok, bad, warn, info, heading, kv, table } from './ui.js';
+import { witnessKeysFrom, logKeysFrom } from './witness-keys.js';
+import { POLICY_FILE, credentialsToRead } from './legacy-paths.js';
 
 /**
  * Commands that connect a local log to a Vouchwell hub.
@@ -18,6 +18,9 @@ import { LOG_DIR, POLICY_FILE, credentialsToRead } from './legacy-paths.js';
 const CRED_DIR = path.join(os.homedir(), '.vouchwell');
 const CRED_FILE = path.join(CRED_DIR, 'credentials.json');
 
+/** How long to wait for a hub to answer an admin command. */
+export const HUB_TIMEOUT_MS = 30_000;
+
 /** @returns {Record<string, { url: string, token: string, log?: string }>} */
 export function loadRemotes() {
   // Read from ~/.proofwire if that's all there is (set up before the rename);
@@ -26,8 +29,10 @@ export function loadRemotes() {
   if (!fs.existsSync(file)) return {};
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return {};
+  } catch (e) {
+    // Not "no hubs": an agent would then start without the organisation's
+    // policy, and the next `remote add` would write over the ones in here.
+    throw new Error(`${file} cannot be read as JSON (${/** @type {Error} */ (e).message}); fix it, or delete it and add the hubs again`);
   }
 }
 
@@ -35,6 +40,8 @@ export function loadRemotes() {
 function saveRemotes(remotes) {
   fs.mkdirSync(CRED_DIR, { recursive: true, mode: 0o700 });
   fs.writeFileSync(CRED_FILE, JSON.stringify(remotes, null, 2) + '\n', { mode: 0o600 });
+  // `mode` applies only to a file it creates; one that was there keeps its own.
+  fs.chmodSync(CRED_FILE, 0o600);
 }
 
 /**
@@ -109,8 +116,10 @@ export async function cmdRemote(args) {
   }
 
   if (action === 'add') {
-    if (!args.url || !args.token) {
+    const token = args.token ?? process.env.VOUCHWELL_HUB_TOKEN;
+    if (!args.url || !token) {
       bad('usage: vw remote add --url <hub url> --token <api key> [--name default] [--log <slug>]');
+      info('or set VOUCHWELL_HUB_TOKEN, to keep the key out of shell history.');
       return 2;
     }
     const name = args.name ?? 'default';
@@ -136,7 +145,7 @@ export async function cmdRemote(args) {
       const res = await fetch(trimSlashes(String(args.url)) + '/v1/me', {
         // Credentials go to this address only: a redirect could carry them elsewhere.
         redirect: 'error',
-        headers: { authorization: `Bearer ${args.token}` },
+        headers: { authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(15_000),
       });
       if (res.status === 401) {
@@ -154,7 +163,7 @@ export async function cmdRemote(args) {
     }
 
     const remotes = loadRemotes();
-    remotes[name] = { url: trimSlashes(String(args.url)), token: String(args.token) };
+    remotes[name] = { url: trimSlashes(String(args.url)), token: String(token) };
     if (args.log) remotes[name].log = String(args.log);
     saveRemotes(remotes);
 
@@ -198,12 +207,12 @@ export async function cmdRemote(args) {
  * Ship everything the hub has not confirmed.
  *
  * @param {any} args
+ * @param {{ dir: string, config: any }} where  The log `vw proxy` would write, under the name it would use.
  */
-export async function cmdPush(args) {
+export async function cmdPush(args, where) {
   const remote = resolveRemote(args);
-  const dir = path.resolve(args.log ?? LOG_DIR());
-  const localLog = ProofLog.open(dir, { readOnly: true });
-  const slug = args.name ?? remote.log ?? localLog.logId;
+  const localLog = ProofLog.open(where.dir, { readOnly: true });
+  const slug = args.name ?? remote.log ?? where.config.remoteLog ?? localLog.logId;
 
   const sink = new RemoteSink({
     url: remote.url,
@@ -251,8 +260,9 @@ export async function cmdPush(args) {
  * Verify a hosted log — from the outside, the way an auditor would.
  *
  * @param {any} args
+ * @param {{ dir: string }} where  A local copy to compare with, if there is one.
  */
-export async function cmdRemoteVerify(args) {
+export async function cmdRemoteVerify(args, where) {
   const remote = resolveRemote(args);
   const slug = args._[1] ?? args.name ?? remote.log;
   if (!slug) {
@@ -276,19 +286,20 @@ export async function cmdRemoteVerify(args) {
   const result = verifyBundle(bundle, {
     minWitnesses: Number(args.witnesses ?? 0),
     trustedWitnesses: witnessKeysFrom(args),
+    trustedLogKeys: logKeysFrom(args),
   });
 
   kv([
-    ['entries', String(bundle.entries.length)],
-    ['root', bundle.root],
+    ['entries', String(bundle.entries?.length ?? 0)],
+    ['root', plain(bundle.root)],
     ['checkpoints', String((bundle.checkpoints ?? []).length)],
-    ['keys', Object.keys(bundle.keyring).join(', ')],
+    ['keys', plain(Object.keys(bundle.keyring ?? {}).join(', '))],
   ]);
   out('');
 
   if (!result.ok) {
     bad(`${result.issues.length} problem(s):`);
-    for (const i of result.issues) out(`  ${c.red('✗')} ${i}`);
+    for (const i of result.issues) out(`  ${c.red('✗')} ${plain(i)}`);
     out('');
     return 1;
   }
@@ -297,7 +308,7 @@ export async function cmdRemoteVerify(args) {
 
   // A hub could still show two histories. Comparing against a local copy is
   // the cheapest way to catch that, and costs nothing when one exists.
-  const dir = path.resolve(args.compare ?? LOG_DIR());
+  const dir = path.resolve(args.compare ?? where.dir);
   if (fs.existsSync(path.join(dir, 'config.json'))) {
     const localLog = ProofLog.open(dir, { readOnly: true });
     if (localLog.size === bundle.treeSize && localLog.root !== bundle.root) {
@@ -351,6 +362,7 @@ export async function cmdPolicy(args) {
         note: args.note ?? '',
         activate: args.draft !== true,
       }),
+      signal: AbortSignal.timeout(HUB_TIMEOUT_MS),
     });
     const body = await res.json();
     if (!res.ok) {
@@ -389,7 +401,7 @@ export async function cmdPolicy(args) {
   }
 
   if (action === 'list') {
-    const res = await fetch(`${remote.url}/v1/policies`, { headers, redirect: 'error' });
+    const res = await fetch(`${remote.url}/v1/policies`, { headers, redirect: 'error', signal: AbortSignal.timeout(HUB_TIMEOUT_MS) });
     const body = await res.json();
     if (!res.ok) {
       bad(body.error?.message ?? `HTTP ${res.status}`);
@@ -554,6 +566,7 @@ export async function cmdSlack(args) {
       method,
       headers: { authorization: `Bearer ${remote.token}`, 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(HUB_TIMEOUT_MS),
     });
     const json = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(json.error?.message ?? `HTTP ${res.status}`);

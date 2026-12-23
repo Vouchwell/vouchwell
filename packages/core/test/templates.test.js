@@ -234,3 +234,15 @@ test('no template pattern can be made slow by a hostile argument', () => {
   assert.equal(res.signal, null, 'a template pattern hung on a hostile argument');
   assert.equal(res.status, 0, res.stderr);
 });
+
+test('a secret file is refused whichever argument a tool takes it under', () => {
+  for (const [target, params] of /** @type {[string, object][]} */ ([
+    ['claude-code.Grep', { path: 'app/.env', pattern: '.*' }],
+    ['claude-code.NotebookEdit', { notebook_path: '/home/me/.ssh/id_rsa' }],
+    ['cursor.edit_file', { target_file: 'deploy/server.pem' }],
+    ['claude-code.Grep', { path: '/p/.vouchwell/entries.jsonl' }],
+  ])) assert.equal(decide(['coding-agent'], target, params).outcome, 'deny', JSON.stringify(params));
+  assert.equal(decide(['coding-agent'], 'claude-code.Grep', { path: 'src', pattern: 'x' }).outcome, 'allow');
+  // Codex gives its shell a list, not a line.
+  assert.equal(decide(['shell-safety'], 'codex.shell', { command: ['bash', '-lc', 'rm -rf build'] }).outcome, 'deny');
+});

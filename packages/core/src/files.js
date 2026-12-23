@@ -216,6 +216,7 @@ salts.jsonl
 # Working files, remade as needed.
 append-state.json*
 hook-pending.json*
+hub-policy.json
 hook.lock
 *.torn
 *.tmp

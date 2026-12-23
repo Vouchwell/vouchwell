@@ -27,6 +27,66 @@
       "reason": "an agent does not edit or read its own audit log directly"
     },
     {
+      "id": "coding-agent.secret-files.path",
+      "when": {
+        "params.path": {
+          "matches": "(^|/)(\\.env|\\.env\\.(local|development|production|staging|test)|[^/\\s]*\\.pem|[^/\\s]*\\.key|id_rsa|id_ecdsa|id_ed25519|credentials\\.json|\\.npmrc|\\.netrc)$"
+        }
+      },
+      "then": "deny",
+      "reason": "secret files (.env, private keys, credentials) are not for an agent to read or write"
+    },
+    {
+      "id": "coding-agent.audit-log.path",
+      "when": {
+        "params.path": {
+          "matches": "(^|/)\\.(vouchwell|proofwire)(/|$)"
+        }
+      },
+      "then": "deny",
+      "reason": "an agent does not edit or read its own audit log directly"
+    },
+    {
+      "id": "coding-agent.secret-files.notebook_path",
+      "when": {
+        "params.notebook_path": {
+          "matches": "(^|/)(\\.env|\\.env\\.(local|development|production|staging|test)|[^/\\s]*\\.pem|[^/\\s]*\\.key|id_rsa|id_ecdsa|id_ed25519|credentials\\.json|\\.npmrc|\\.netrc)$"
+        }
+      },
+      "then": "deny",
+      "reason": "secret files (.env, private keys, credentials) are not for an agent to read or write"
+    },
+    {
+      "id": "coding-agent.audit-log.notebook_path",
+      "when": {
+        "params.notebook_path": {
+          "matches": "(^|/)\\.(vouchwell|proofwire)(/|$)"
+        }
+      },
+      "then": "deny",
+      "reason": "an agent does not edit or read its own audit log directly"
+    },
+    {
+      "id": "coding-agent.secret-files.target_file",
+      "when": {
+        "params.target_file": {
+          "matches": "(^|/)(\\.env|\\.env\\.(local|development|production|staging|test)|[^/\\s]*\\.pem|[^/\\s]*\\.key|id_rsa|id_ecdsa|id_ed25519|credentials\\.json|\\.npmrc|\\.netrc)$"
+        }
+      },
+      "then": "deny",
+      "reason": "secret files (.env, private keys, credentials) are not for an agent to read or write"
+    },
+    {
+      "id": "coding-agent.audit-log.target_file",
+      "when": {
+        "params.target_file": {
+          "matches": "(^|/)\\.(vouchwell|proofwire)(/|$)"
+        }
+      },
+      "then": "deny",
+      "reason": "an agent does not edit or read its own audit log directly"
+    },
+    {
       "id": "coding-agent.audit-log-shell",
       "when": {
         "params.command": {

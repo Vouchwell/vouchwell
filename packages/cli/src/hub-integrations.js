@@ -1,4 +1,4 @@
-import { resolveRemote } from './remote-cmds.js';
+import { resolveRemote, HUB_TIMEOUT_MS } from './remote-cmds.js';
 import { c, out, ok, bad, warn, info, heading, table } from './ui.js';
 
 /**
@@ -23,6 +23,7 @@ function caller(args, base) {
       method,
       headers: { authorization: `Bearer ${remote.token}`, 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(HUB_TIMEOUT_MS),
     });
     const json = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(json.error?.message ?? `HTTP ${res.status}`);
