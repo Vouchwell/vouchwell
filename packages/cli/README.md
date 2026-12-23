@@ -119,7 +119,8 @@ vw cosign                  have an independent witness counter-sign your root
 vw shred --before <date>   destroy payload commitments, keep the audit trail
 ```
 
-`vw verify` exits non-zero when a log has been altered — put it in CI.
+`vw verify` exits non-zero when a log has been altered — put it in CI. A flag a
+command does not take is an error rather than ignored.
 
 ## What it does not do
 

@@ -62,7 +62,8 @@ them:
 
 **Residual risk.** Entries appended *after* the last checkpoint can be removed
 without contradicting any published root. Checkpoint frequently: the proxy
-writes one at the end of every session, and a checkpoint costs one signature.
+writes one at the end of every session, a hub at least hourly for every log that
+has grown, and a checkpoint costs one signature.
 
 ---
 
@@ -105,7 +106,12 @@ Specific controls:
 - **Egress guard** runs before any allow rule and refuses to pass credentials
   or card numbers to a tool, whatever the rest of the policy says.
 - **Budgets** commit at decision time, so concurrent calls cannot race past a
-  cap.
+  cap, and count amounts by size, so a negative one does not make room.
+- **Patterns** get one second per argument. The argument is the agent's to write,
+  and a call padded until its check outlasts the caller's patience would
+  otherwise go unchecked; a rule that stops calls counts that as a match.
+- **What the proxy cannot read is not passed on.** A line that is not JSON to it
+  may be to the server, and a `tools/call` with no id may still be run.
 - **Rate limits** count allowed calls only, so a denied flood cannot exhaust
   someone else's quota.
 - **Escalation** routes to a human, who sees a *redacted* preview — approving
@@ -130,6 +136,11 @@ self-hosted transparency log fundamentally cannot defend against alone.
 extends the last root it saw from that log, and refuses to sign two different
 roots at the same size. An auditor who requires *k* witness signatures from
 witnesses **they** chose forces the operator to show everyone the same history.
+
+A witness remembers by the log's name, and the name it signed is inside the
+checkpoint. Verifiers refuse a bundle whose checkpoints name another log than
+the bundle does, so two histories witnessed as two logs cannot both be handed
+out as one. Check that the name shown is the log you were told about.
 
 ```bash
 vw check evidence.json --witnesses 2 --witness-keys witnesses.json
@@ -174,8 +185,8 @@ verify.
 **Residual risk.** The redacted *preview* is stored in the clear and is
 best-effort. The detectors catch known credential formats and common PII
 patterns; they will not catch a secret shaped like ordinary prose. If previews
-are unacceptable for a workload, seal without one — the commitment alone is
-sufficient for proof.
+are unacceptable for a workload, seal without one (`"previews": "none"`) — the
+commitment alone is sufficient for proof.
 
 ---
 
@@ -197,10 +208,11 @@ Not attacks on the evidence, but on the people and machines that handle it.
 | Attack | Mitigation |
 | ------ | ---------- |
 | **DNS rebinding against `vw dash`.** A web page points its own domain at `127.0.0.1` and reads the local dashboard's receipts as if same-origin. | The dashboard answers only to `Host: 127.0.0.1`, `localhost` or `[::1]` on its own port; any other name gets a 403 before anything is read. |
-| **Script injection into the dashboard or console** via strings in receipts (tool names, reasons, principals). | Everything is escaped on output, and the dashboard's CSP allows only its own inline script, by SHA-256 hash, and no other script source. The hub console's CSP allows no script at all. Neither page can be framed. |
+| **Script injection into the dashboard or console** via strings in receipts (tool names, reasons, principals). | Everything is escaped on output, and the dashboard's CSP allows only script files it serves itself, nothing inline. The hub console's CSP allows no script at all. Neither page can be framed. |
 | **Account discovery at hub sign-in** by timing: an unknown email used to return before the password hash ran. | Every attempt pays for one scrypt, known account or not, and the response is identical either way. |
 | **Credential stuffing** spread over many addresses, which a per-address limit never sees. | Failed sign-ins are also counted per account: ten, then one more every 90 seconds, from anywhere. A throttled account is refused before its password is checked, and an account that does not exist throttles identically. Password-reset requests share the strict sign-in limit. |
 | **Argument injection when launching a tool server on Windows.** `.cmd` shims such as `npx` need cmd.exe, which has its own metacharacters and no notion of backslash escapes. | The command is resolved first; an `.exe` runs with no shell. A shim gets each argument escaped for the C runtime and then `^`-escaped for cmd.exe, twice, since the shim re-parses `%*`. Tested against a real shim with quotes, `&`, `%VAR%`, `!`, `^` and trailing backslashes. |
+| **Taking over an account by inviting it.** Accounts are shared across a hub's organisations, and an invitation's link is handed to the admin who asked for it. | An invitation sets a password only for an account nobody has claimed. For any other it asks for the current password, under the same limit on wrong guesses as signing in, and adds the membership only then. An address signed up by one organisation is not taken as proof of who it is by the next. |
 | **Attacks on single sign-on**: a forged or replayed ID token, a sign-in finished in the victim's browser (login CSRF), a reassigned email taking over an account, or an issuer URL pointed at internal addresses. | Full ID-token verification (asymmetric signatures only; issuer, audience, expiry, nonce); PKCE; a single-use state bound to the browser by a cookie; accounts bound to the provider's subject, not just the email; every request to the provider refused on private addresses at connect time, after DNS, with no redirects. See [`SSO.md`](SSO.md). |
 | **A forged Slack approval**: a request to the hub's Slack endpoint claiming someone clicked Approve. | Every click must carry Slack's HMAC signature over the exact body, made with that organisation's signing secret and dated within five minutes; anything else changes nothing and gets the same `401`, whether or not the approval exists. An optional approver list limits who may decide even with a genuine click. The hub only ever sends to `hooks.slack.com`. See [`SLACK.md`](SLACK.md). |
 | **A poisoned CI dependency** (a GitHub Action whose tag is moved to malicious code). | Every action is pinned to a full commit SHA; Dependabot proposes updates as reviewable PRs. Workflows get a read-only token unless a job declares otherwise. |
@@ -236,6 +248,6 @@ Tracked honestly rather than quietly:
 3. **Policy is only as good as it is written.** Vouchwell validates syntax
    aggressively — a typo is a load error — but it cannot know that your deny
    rule has a gap in it. Policies deserve tests, like any other code.
-4. **No distributed log yet.** `0.1.0` is a single-writer local log. Multiple
-   concurrent proxies need either separate logs (each independently verifiable)
-   or the hosted log service, which serialises appends.
+4. **One machine per log.** Processes on one machine can share a log: each takes
+   its lock and reads what the others wrote first. Agents on different machines
+   need a log each, which a hub gathers in one place.

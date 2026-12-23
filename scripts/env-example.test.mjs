@@ -24,9 +24,13 @@ const TEST = /\.test\.(js|mjs|cjs)$/;
 /**
  * `process.env.NAME`, `process.env['NAME']`, and the same through an `env`
  * parameter (the hub's bin.js and signer.js take one). Not `.env` after a
- * dot: that is a file name such as .env.example in a comment.
+ * dot: that is a file name such as .env.example in a comment. Nor `env.js`
+ * after a slash, which is a file too.
  */
-const READ = /(?:\bprocess\.env|(?<![.\w$])env)(?:\.([A-Za-z_]\w*)|\[\s*['"]([A-Za-z_]\w*)['"]\s*\])/g;
+const READ = /(?:\bprocess\.env|(?<![./\w$])env)(?:\.([A-Za-z_]\w*)|\[\s*['"]([A-Za-z_]\w*)['"]\s*\])/g;
+
+/** The hub's numeric settings, read by name: `numberFrom('NAME', …)`. */
+const READ_NUMBER = /\bnumberFrom\(\s*['"]([A-Za-z_]\w*)['"]/g;
 
 /**
  * Names built from a template, which READ cannot follow: the hub's signer,
@@ -53,7 +57,7 @@ export function variablesRead(root, files) {
     } catch {
       continue;
     }
-    for (const m of text.matchAll(READ)) {
+    for (const m of [...text.matchAll(READ), ...text.matchAll(READ_NUMBER)]) {
       // Windows spells it Path; the variable is PATH, case-insensitively.
       const name = (m[1] ?? m[2]) === 'Path' ? 'PATH' : (m[1] ?? m[2]);
       found.set(name, [...new Set([...(found.get(name) ?? []), file])]);
@@ -74,15 +78,16 @@ test('.env.example lists every environment variable the code reads', () => {
   assert.ok(read.size > 50, `the scan found only ${read.size} variables: has READ stopped matching?`);
 });
 
-test('a variable read in new code, by either spelling, is found', () => {
+test('a variable read in new code, by any spelling, is found', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vw-env-'));
   fs.mkdirSync(path.join(dir, 'packages/cli/src'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'packages/cli/test'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'packages/cli/src/new.js'),
-    "const a = process.env.VOUCHWELL_NEW_ONE;\nconst b = env['VOUCHWELL_OTHER'];\n// see .env.example\n");
+    "const a = process.env.VOUCHWELL_NEW_ONE;\nconst b = env['VOUCHWELL_OTHER'];\n"
+    + "import { numberFrom } from './env.js';\nconst c = numberFrom('VOUCHWELL_THIRD', { min: 1 });\n// see .env.example\n");
   fs.writeFileSync(path.join(dir, 'packages/cli/test/new.test.js'), 'process.env.ONLY_IN_A_TEST = "1";\n');
   const files = ['packages/cli/src/new.js', 'packages/cli/test/new.test.js'];
-  assert.deepEqual([...variablesRead(dir, files).keys()].sort(), ['VOUCHWELL_NEW_ONE', 'VOUCHWELL_OTHER']);
+  assert.deepEqual([...variablesRead(dir, files).keys()].sort(), ['VOUCHWELL_NEW_ONE', 'VOUCHWELL_OTHER', 'VOUCHWELL_THIRD']);
 });
 
 test("the per-role signer names are the ones signer.js builds", () => {

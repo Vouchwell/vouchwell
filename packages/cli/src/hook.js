@@ -653,7 +653,7 @@ function openOrCreate(dir) {
   // Opened or created in one step each, never "check, then act": the hook
   // lock is held, but a log is a directory anyone can write to.
   if (readIfPresent(path.join(dir, 'config.json')) !== null) {
-    // Logs made here before 0.9 had nothing keeping their signing key out of
+    // Logs earlier versions made here had nothing keeping their signing key out of
     // git, in a project whose agent commits.
     ignoreSecrets(dir);
     return LogAppender.open(dir);

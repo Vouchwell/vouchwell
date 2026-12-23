@@ -55,7 +55,13 @@ card numbers, emails and so on). The salts stay in the log's private
 `salts.jsonl`, so you can later prove what a value was:
 `log.reveal(seq, "params", value)`. Or you can destroy the salts, and the value
 becomes unprovable forever while the receipt still verifies:
-`log.shred(predicate)`.
+`log.shred(predicate)`. The preview is signed, so shredding leaves it: where
+arguments will hold personal data, pass `previews="none"` to the `Recorder` and
+receipts keep commitments only.
+
+Several processes can write one log: Python agents, `vw proxy` and a coding
+agent's hooks take turns, whichever language each is in. A write cut short by a
+crash is set aside in `entries.jsonl.torn`, and the log carries on.
 
 ### Check calls before they run
 
@@ -136,6 +142,13 @@ bundle can't influence:
 verify_bundle(bundle, min_witnesses=1, trusted_witnesses={"pw1…": "<public key>"})
 ```
 
+On its own a bundle proves someone signed this history, not who. Pin the log's
+key, as its owner published it (`vw keys --json`), to know:
+
+```python
+verify_bundle(bundle, trusted_log_keys={"pw1…": "<public key>"})
+```
+
 `vw report` (from the npm CLI) turns a log written here into an evidence pack
 for auditors.
 
@@ -163,6 +176,7 @@ crosses a network unencrypted.
 | `receipt` | Build, seal, sign and verify receipts |
 | `checkpoint` | Signed tree heads, witness countersignatures |
 | `log` | `ProofLog`, the on-disk log the CLI shares, and `verify_bundle` |
+| `files` | The writer lock shared with the CLI, and crash recovery |
 | `record` | `Recorder`, for Python agents |
 | `remote` | `push` to a hub |
 

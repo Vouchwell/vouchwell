@@ -198,19 +198,27 @@ evidence.
 
 Four defaults chosen so the failure modes are safe:
 
-- **A typo is a load error, not a skipped rule.** A misspelled operator in a
-  `deny` rule must never quietly read as "allow".
+- **A typo is a load error, not a skipped rule.** A misspelled operator, a
+  misspelled `then`, or a condition on a field no call has must never quietly
+  read as "allow". Fields a policy does not know (an owner, a ticket number)
+  are left alone unless they look like a slip or read as if they did something.
 - **A pattern that could hang is a load error too.** `matches` runs against
   arguments the agent chose, and a pattern like `(a+)+$` takes exponential
   time on the right input. Patterns that repeat a group containing its own
   repetition, alternatives or optional parts, and backreferences, are refused
   when a policy loads or is published, with a suggested rewrite (`(a|b)+` is
-  `[ab]+`).
+  `[ab]+`). What is left gets one second per argument; a rule that stops calls
+  counts a pattern that runs out of time as a match.
 - **`escalate` with no approver resolves to `deny`.** A system that degrades
   into "allow everything" under stress is worse than no system.
 - **Budgets commit at decision time, not on completion.** Otherwise three
   pipelined refunds all evaluate against an empty ledger and every one passes a
-  cap they collectively blow through.
+  cap they collectively blow through. They count how much moves, whichever way:
+  a negative amount does not give room back.
+
+`matches` and `contains` read a list as well as text, so a rule about commands
+holds for `["rm", "-rf", "/"]` too. A rule that stops a call applies if any item
+matches; one that allows it needs every item to.
 
 ### Start from a template
 
@@ -413,11 +421,15 @@ Hub
   vw streams list|add|test       events to Splunk, Datadog, OTel, a webhook (admin key)
 
 Govern
-  vw keys                        public keys to publish for verifiers
+  vw keys                        public keys to publish for verifiers  [--json]
   vw witness keygen              create an independent witness identity
   vw trust <kid> <pubkey>        trust a witness or another signer
   vw shred --before <date>       destroy payload commitments, keep the audit trail
+                                 [--principal --session --seq; together, all must hold]
 ```
+
+A flag a command does not take is an error, so a misspelled `--witnesses` cannot
+pass for a requirement met.
 
 `vw verify` exits non-zero when a log has been altered — put it in CI. It also
 lists calls that were authorised and sent but never finished (the agent died
@@ -451,7 +463,8 @@ The same rules as `vw proxy`, receipt for receipt: the policy (budgets and
 rate limits included) decides first; an allowed call gets an intent receipt
 *before* it runs and a linked outcome after; a refused one never runs;
 `monitor: true` records what would have been blocked without blocking it.
-Call `rec.finalize()` on shutdown.
+Call `rec.finalize()` on shutdown. Where arguments will hold personal data, pass
+`previews: 'none'`, so receipts keep commitments only.
 
 Tools described as objects with an `execute` function (the Vercel AI SDK's
 `tool()`, Mastra) can be wrapped in one go:
@@ -503,9 +516,9 @@ install, no token. It fails the build if a bundle was edited, truncated, or
 signed by a key other than yours:
 
 ```yaml
-- uses: Vouchwell/vouchwell/verify@v0.8.2
+- uses: Vouchwell/vouchwell/verify@v0.8.5
   with:
-    log-keys: evidence/log-keys.json   # from `vw keys`
+    log-keys: evidence/log-keys.json   # from `vw keys --json`
 ```
 
 ### Let an agent read its own record
@@ -564,7 +577,7 @@ including the known gaps.
 ## Status
 
 Cryptography, policy engine, proxy, CLI, the multi-tenant hub and the Python SDK are
-complete and covered by **400+ tests**: the published RFC 6962 Certificate
+complete and covered by **750+ tests**: the published RFC 6962 Certificate
 Transparency reference tree and RFC 8032 Ed25519 vectors, exhaustive Merkle
 proof verification for every tree size up to 128 and every `(m, n)` consistency
 pair up to 48, and end-to-end tests that run a real agent through a real proxy
