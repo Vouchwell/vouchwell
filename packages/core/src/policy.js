@@ -633,8 +633,11 @@ export class Policy {
           meta: { limit: budget.limit, window: budget.window ?? '24h', unreadable: field },
         };
       }
+      // How much moves, whichever way. Taken as signed, one call for -1000
+      // gave a budget 1000 of room, and nothing says the tool refused it.
+      const amount = Math.abs(proposed);
       const spent = history ? history.sumSince(budget, windowMs, evalCtx) : 0;
-      if (spent + proposed > budget.limit) {
+      if (spent + amount > budget.limit) {
         fired.push(budget.id);
         if (budget.then === 'allow') continue;
         return {
@@ -642,10 +645,10 @@ export class Policy {
           rules: fired,
           reason:
             `budget ${budget.id} would be exceeded: ${spent} already committed ` +
-            `plus ${proposed} proposed, against a cap of ${budget.limit} per ` +
+            `plus ${amount} proposed, against a cap of ${budget.limit} per ` +
             `${budget.window ?? '24h'}`,
           policy: this.hash,
-          meta: { spent, proposed, limit: budget.limit, window: budget.window ?? '24h' },
+          meta: { spent, proposed: amount, limit: budget.limit, window: budget.window ?? '24h' },
         };
       }
     }
@@ -791,7 +794,7 @@ export class History {
       const v = Number(
         pluck({ metrics: e.action.metrics ?? {}, params: e.action.params?.preview ?? {} }, rule.field),
       );
-      if (Number.isFinite(v)) total += v;
+      if (Number.isFinite(v)) total += Math.abs(v);
     }
     return total;
   }

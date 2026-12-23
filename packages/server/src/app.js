@@ -1225,7 +1225,11 @@ export class Hub {
       const log = this._log(ctx.principal, String(b.log ?? ctx.principal.logId ?? ''));
 
       const id = newId('approval');
-      const expiresAt = new Date(Date.now() + this.config.approvalTtlSeconds * 1000).toISOString();
+      // No longer than the agent will wait, when it says: approving a request
+      // it has given up on would record a yes to something already refused.
+      const asked = Number(b.expiresInSeconds);
+      const ttl = Math.min(this.config.approvalTtlSeconds, asked > 0 ? asked : Infinity);
+      const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
       // The inbox lists these, so a list it must be, whatever was sent.
       const rules = Array.isArray(b.rules) ? b.rules.map(String) : [];
       const params = fitForInbox(b.params ?? {});
