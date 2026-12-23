@@ -18,48 +18,34 @@ export declare function nodeHash(left: Buffer, right: Buffer): Buffer;
  */
 export declare function merkleRoot(leaves: Buffer[]): Buffer;
 /**
- * An append-only tree that keeps the root cheap to maintain.
+ * An append-only tree that keeps roots and proofs cheap.
  *
- * Internally this is a binary counter of complete subtrees: appending a leaf
- * pushes a size-1 subtree and merges equal-sized neighbours, so an append is
- * O(log n) rather than the O(n) a full recomputation would cost. The root is
- * the right-to-left fold of that stack, which is exactly RFC 6962's
- * "split at the largest power of two" decomposition read from the other end.
+ * It holds the hash of every *complete* subtree: `_nodes[d][i]` covers leaves
+ * `i·2^d` up to `(i+1)·2^d`. An append adds a leaf and whichever subtrees it
+ * completes, one hash each and one per append on average, and nothing already
+ * there ever changes.
+ *
+ * That is enough for everything. RFC 6962 splits a range of leaves at the
+ * largest power of two inside it, so the left half is always one of these
+ * complete subtrees, already hashed, and only the right edge is left to fold:
+ * at most log₂(n) hashes, for the tree at any size it has ever had. Working
+ * from the leaves instead costs the whole tree each time. Checking a log
+ * against its own checkpoints does it once per checkpoint: 100 of them over
+ * 20,000 entries took three seconds, and now takes a few milliseconds.
  */
 export declare class MerkleTree {
     /** @type {Buffer[]} */
     leaves: Buffer[];
-    /** @type {{ size: number, hash: Buffer }[]} */
-    _stack: {
-        size: number;
-        hash: Buffer;
-    }[];
+    /** Complete subtrees by height; `_nodes[0]` is `leaves`. @type {Buffer[][]} */
+    _nodes: Buffer[][];
     /**
-     * Cached level structure, built on demand for proof generation.
-     * `_levels[0]` is the leaves; each subsequent level pairs adjacent nodes
-     * and promotes an unpaired last node. Invalidated on append.
-     * @type {Buffer[][]|null}
+     * Folds of the right edge at the current size, by where they start. Every
+     * proof against the current root needs some of the same few.
+     * @type {Map<number, Buffer>}
      */
-    _levels: Buffer[][] | null;
+    _edge: Map<number, Buffer>;
     /** @param {Buffer[]} [leaves] Existing leaf hashes, oldest first. */
     constructor(leaves?: Buffer[]);
-    /**
-     * Build the level structure, so an inclusion proof is a walk up the tree
-     * rather than a recomputation of it.
-     *
-     * The naive recursive PATH is O(n) per proof because it rebuilds every
-     * subtree root it passes. That is invisible on a toy log and quadratic on a
-     * real one: generating proofs for all n entries of an export costs O(n²),
-     * which measured at 41 seconds for 4,000 receipts and would be hours for a
-     * hundred thousand. One O(n) build amortised across every proof turns each
-     * one into O(log n).
-     *
-     * Pairing adjacent nodes and promoting the odd one out is exactly RFC 6962's
-     * "split at the largest power of two" decomposition, read bottom-up.
-     *
-     * @returns {Buffer[][]}
-     */
-    _buildLevels(): Buffer[][];
     /** @returns {number} */
     get size(): number;
     /**
@@ -67,6 +53,16 @@ export declare class MerkleTree {
      * @returns {number} The index the leaf was stored at.
      */
     append(hash: Buffer): number;
+    /**
+     * The root over leaves `lo` up to `hi`, where the range is one RFC 6962's
+     * splitting produces: `lo` a multiple of the power of two it splits at.
+     *
+     * @param {number} lo
+     * @param {number} hi
+     * @returns {Buffer}
+     * @private
+     */
+    private _range;
     /** @returns {Buffer} */
     get root(): Buffer;
     /**
@@ -78,12 +74,16 @@ export declare class MerkleTree {
      */
     rootAt(size: number): Buffer;
     /**
+     * PATH(m, D[n]) from RFC 6962 §2.1.1.
+     *
      * @param {number} index
      * @param {number} [treeSize]  Defaults to the current size.
      * @returns {Buffer[]}
      */
     inclusionProof(index: number, treeSize?: number): Buffer[];
     /**
+     * PROOF(m, D[n]) from RFC 6962 §2.1.2.
+     *
      * @param {number} fromSize
      * @param {number} [toSize]  Defaults to the current size.
      * @returns {Buffer[]}

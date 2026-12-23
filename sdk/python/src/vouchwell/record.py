@@ -27,6 +27,7 @@ import inspect
 import json
 import time
 import uuid
+import warnings
 from typing import Any, Callable, Optional
 
 from .log import ProofLog
@@ -77,6 +78,7 @@ class _Call:
                 actor=rec.actor,
                 action={"kind": "tool_call", "target": self.target, "params": self.params, **({"metrics": self.metrics} if self.metrics else {})},
                 decision=decision,
+                previews=rec.previews,
             )
             raise PolicyDenied(self.target, decision, receipt)
         # Durable before the call runs: a crash mid-call still leaves evidence
@@ -86,6 +88,7 @@ class _Call:
             action={"kind": "tool_call", "target": self.target, "params": self.params, **({"metrics": self.metrics} if self.metrics else {})},
             decision=decision,
             phase="intent",
+            previews=rec.previews,
         )
         self._started = time.monotonic()
         return self
@@ -105,14 +108,20 @@ class _Call:
             }
         # Metrics are left off the outcome: they were counted on the intent,
         # and counting them twice would halve every budget.
-        self.outcome = self._rec.log.append(
-            actor=self._rec.actor,
-            action={"kind": "tool_call", "target": self.target, "params": self.params},
-            decision=self.intent["decision"],
-            result=result,
-            phase="outcome",
-            ref=entry_hash(self.intent),
-        )
+        try:
+            self.outcome = self._rec.log.append(
+                actor=self._rec.actor,
+                action={"kind": "tool_call", "target": self.target, "params": self.params},
+                decision=self.intent["decision"],
+                result=result,
+                phase="outcome",
+                ref=entry_hash(self.intent),
+                previews=self._rec.previews,
+            )
+        except Exception as err:
+            # The call has happened, and its intent is on record. Raised, this
+            # would read as the call failing, and be tried again.
+            warnings.warn(f"{self.target} ran, but its result could not be recorded: {err}", RuntimeWarning, stacklevel=2)
         return False  # never swallow the tool's own exception
 
 
@@ -126,8 +135,17 @@ class Recorder:
         session: Optional[str] = None,
         namespace: str = "",
         decide: Optional[Callable[[str, Any], dict]] = None,
+        previews: str = "all",
     ) -> None:
+        """``previews`` is which redacted copies receipts carry beside their
+        commitments: ``all``, ``params`` or ``none``. One is signed into the
+        receipt, so ``shred`` cannot take it out again: for arguments that hold
+        personal data the redactor does not know (names, addresses), use ``none``."""
         from . import __version__
+
+        if previews not in ("all", "params", "none"):
+            raise ValueError(f"previews must be all, params or none; got {previews!r}")
+        self.previews = {"params": previews != "none", "result": previews == "all"}
 
         self.log = log
         self.namespace = namespace

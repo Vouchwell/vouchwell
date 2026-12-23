@@ -47,6 +47,13 @@ export declare function extractMetricsChecked(config: Record<string, any>, targe
     unreadable: string[];
 };
 /**
+ * Refuse a metrics config that names no argument to read, before the first
+ * call it would have failed on.
+ *
+ * @param {unknown} config
+ */
+export declare function validateMetrics(config: unknown): void;
+/**
  * Cross-check a policy's budgets against the metrics this runtime can actually
  * produce.
  *
@@ -223,6 +230,27 @@ export declare class McpProxy extends EventEmitter {
     };
     /** @param {ProxyOptions} opts */
     constructor(opts: ProxyOptions);
+    /**
+     * Something went wrong here, rather than being refused. Told to whoever
+     * listens for `error`, and to stderr when nobody does: an EventEmitter
+     * throws an `error` nobody handles, which ended the proxy, and the agent's
+     * session with it, over one receipt that could not be written.
+     *
+     * @param {Error} err
+     * @private
+     */
+    private _problem;
+    /**
+     * Record a tool call this proxy refuses for how it was sent, whatever the
+     * policy says of the tool.
+     *
+     * @param {any} message
+     * @param {string} rule
+     * @param {string} reason
+     * @returns {import('@vouchwell/core').Receipt}
+     * @private
+     */
+    private _refuse;
     /**
      * A JSON-RPC batch: an array of messages in one line, which MCP's
      * 2025-03-26 revision allowed.

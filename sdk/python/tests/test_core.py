@@ -147,3 +147,15 @@ def test_non_canonical_base64url_is_refused():
     tweaked = sig[:-1] + alphabet[alphabet.index(sig[-1]) ^ 1]
     assert verify(pub, b"", sig)
     assert not verify(pub, b"", tweaked)
+
+
+def test_the_trees_own_proofs_match_the_reference_at_every_size():
+    from vouchwell.merkle import MerkleTree, consistency_proof, inclusion_proof, leaf_hash, merkle_root
+
+    leaves = [leaf_hash(str(i).encode()) for i in range(40)]
+    tree = MerkleTree(leaves)
+    for size in range(1, 41):
+        then = leaves[:size]
+        assert tree.root_at(size) == merkle_root(then)
+        assert all(tree.inclusion_proof(i, size) == inclusion_proof(then, i) for i in range(size))
+        assert all(tree.consistency_proof(m, size) == consistency_proof(then, m) for m in range(size + 1))

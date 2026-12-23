@@ -47,7 +47,7 @@ export declare class LogAppender {
     /**
      * The receipts timestamped within the last `windowMs`, oldest first: what a
      * policy's budgets and rate limits look at. Read from the end of the file
-     * back, stopping at the first older receipt.
+     * back, stopping once a run of receipts is older.
      *
      * @param {number} windowMs
      * @returns {import('./receipt.js').Receipt[]}
@@ -60,6 +60,15 @@ export declare class LogAppender {
      * @returns {import('./receipt.js').Receipt}
      */
     append(args: Parameters<import('./log.js').ProofLog['append']>[0]): import('./receipt.js').Receipt;
+    /**
+     * Bring the state level with the file: set aside a line a dead writer left
+     * unfinished, and take in what others appended since this was opened.
+     * Holding the lock.
+     * @private
+     */
+    private _catchUp;
+    /** @param {Parameters<import('./log.js').ProofLog['append']>[0]} args @private */
+    private _append;
     /**
      * Sign and store the current tree head, as `ProofLog#checkpoint` does.
      *

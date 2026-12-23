@@ -21,6 +21,16 @@ export declare class ProofLog {
     /** Bytes of entries.jsonl this instance has read, so `refresh` reads only what is new. */
     _bytes: any;
     /**
+     * An unfinished last line in entries.jsonl: `savedTo` where it was moved,
+     * when this instance may write; null where it is still in place, which
+     * `audit` then reports.
+     * @type {{ bytes: number, savedTo: string | null } | null}
+     */
+    torn: {
+        bytes: number;
+        savedTo: string | null;
+    } | null;
+    /**
      * @param {string} dir
      * @param {object} state
      * @private
@@ -114,6 +124,13 @@ export declare class ProofLog {
             result?: boolean;
         };
     }): import('./receipt.js').Receipt;
+    /**
+     * Bring this instance level with the file before writing to it: finish or
+     * set aside a line a dead writer left, then read what others added. Holding
+     * the lock, so nobody is still writing that line.
+     * @private
+     */
+    private _catchUp;
     /** @param {Parameters<ProofLog['append']>[0]} args @private */
     private _append;
     /**
@@ -132,6 +149,11 @@ export declare class ProofLog {
      * signature is the evidence, and it has to be in the file that gets exported.
      * The checkpoint body is unchanged, so every existing signature over it stays
      * valid; only the signature set grows.
+     *
+     * It has to be a witness's, and is checked against that witness's key when
+     * the log holds it (`trustKey`). Signatures arrive from parties this log does
+     * not control, and one naming the log's own key would otherwise replace the
+     * log's signature on its checkpoint, which then reads as tampering.
      *
      * @param {number} size
      * @param {import('./checkpoint.js').Signature} signature
@@ -177,6 +199,10 @@ export declare class ProofLog {
     shred(predicate: (receipt: import('./receipt.js').Receipt) => boolean): number;
     /**
      * Register another party's public key so their signatures verify here.
+     *
+     * The key id has to be the key's own. It arrives from a witness's server as
+     * often as from a person, and a pair that named this log's key id with
+     * another key would leave every receipt here failing to verify.
      *
      * @param {string} kid
      * @param {string} publicKey  base64url

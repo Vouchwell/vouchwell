@@ -3,7 +3,8 @@ log and countersigned by witnesses. Mirrors packages/core/src/checkpoint.js."""
 
 from __future__ import annotations
 
-from typing import Optional
+import re
+from typing import Any, Optional
 
 from .hashing import CHECKPOINT_PREFIX, hash_object
 from .keys import Identity, sign, verify
@@ -14,6 +15,28 @@ CHECKPOINT_VERSION = 1
 
 def build_checkpoint(*, log: str, size: int, root: str, head: str, ts: Optional[str] = None) -> dict:
     return {"v": CHECKPOINT_VERSION, "log": log, "size": size, "root": root, "head": head, "ts": ts or now_iso()}
+
+
+def checkpoint_body_problem(body: Any) -> Optional[str]:
+    """What is wrong with the shape of a checkpoint's body, or None.
+
+    A signature says who wrote it, not that its size is a number; see the same
+    function in packages/core/src/checkpoint.js."""
+    if not isinstance(body, dict):
+        return "body must be an object"
+    if not isinstance(body.get("log"), str) or not body["log"]:
+        return "log must be a non-empty string"
+    size = body.get("size")
+    # 5.0 and 5 are one number in JSON, and in the canonical form that is signed.
+    whole = isinstance(size, int) or (isinstance(size, float) and size.is_integer())
+    if isinstance(size, bool) or not whole or not 0 <= size <= 2**53 - 1:
+        return "size must be a whole number, zero or more"
+    for field in ("root", "head"):
+        if not isinstance(body.get(field), str) or not re.fullmatch(r"[0-9a-f]{64}", body[field]):
+            return f"{field} must be 64 lowercase hex characters"
+    if not isinstance(body.get("ts"), str) or not body["ts"]:
+        return "ts must be a non-empty string"
+    return None
 
 
 def checkpoint_digest(body: dict) -> bytes:
@@ -54,6 +77,9 @@ def verify_checkpoint(
     body = checkpoint["body"]
     if body.get("v") != CHECKPOINT_VERSION:
         issues.append(f"unsupported checkpoint version {body.get('v')}")
+    malformed = checkpoint_body_problem(body)
+    if malformed:
+        issues.append(f"malformed checkpoint: {malformed}")
     digest = checkpoint_digest(body)
     has_log_sig = False
     # Each witness counts once, however often its signature is repeated;

@@ -74,6 +74,10 @@ export class PolicyDenied extends Error {
  * @property {(target: string, params: unknown) => Record<string, number>} [metrics]
  *   The clear-text numbers budgets aggregate over, e.g. `{ amount_usd: 45 }`.
  * @property {boolean} [monitor]  Decide and record, but never block.
+ * @property {'all' | 'params' | 'none'} [previews]  Which redacted copies receipts
+ *   carry beside their commitments; `all` unless set. One is signed into the
+ *   receipt, so shredding cannot take it out again: for arguments that hold
+ *   personal data the redactor does not know (names, addresses), use `none`.
  */
 
 export class Recorder {
@@ -85,6 +89,11 @@ export class Recorder {
         throw new TypeError(`Recorder needs ${field}, a non-empty string`);
       }
     }
+    const previews = opts.previews ?? 'all';
+    if (!['all', 'params', 'none'].includes(previews)) {
+      throw new TypeError(`previews must be all, params or none; got ${JSON.stringify(previews)}`);
+    }
+    this.previews = { params: previews !== 'none', result: previews === 'all' };
     this.log = opts.log;
     this.policy = opts.policy ?? null;
     this.approver = opts.approver ?? null;
@@ -281,6 +290,7 @@ export class Recorder {
       result: a.result,
       phase: a.phase ?? 'atomic',
       ref: a.ref,
+      previews: this.previews,
     });
     // The receipt just written, and anything another writer appended before it.
     this._syncHistory();

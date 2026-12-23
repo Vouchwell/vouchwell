@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import { ProofLog, Policy } from '@vouchwell/core';
 import { McpProxy, validateMetrics } from '../src/proxy.js';
 import { LineFramer } from '../src/jsonrpc.js';
@@ -161,7 +162,7 @@ test('the proxy leaves when its server does, though the client has not', async (
   fs.writeFileSync(quits, 'setTimeout(() => process.exit(5), 100)');
   const log = path.join(dir, 'leaves');
   ProofLog.create(log);
-  const bin = new URL('../../cli/src/bin.js', import.meta.url).pathname;
+  const bin = fileURLToPath(new URL('../../cli/src/bin.js', import.meta.url));
   const child = spawn(process.execPath, [bin, 'proxy', '--no-remote', '--log', log, '--', process.execPath, quits], { stdio: ['pipe', 'pipe', 'pipe'], cwd: dir });
   const code = await new Promise((ok) => {
     const timer = setTimeout(() => { child.kill('SIGKILL'); ok('still running'); }, 8000);

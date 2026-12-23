@@ -75,11 +75,14 @@ def build_receipt(
     phase: str = "atomic",
     ref: Optional[str] = None,
     ts: Optional[str] = None,
+    previews: Optional[dict] = None,
 ) -> tuple[dict, dict]:
     """An unsigned receipt body, and the salts to keep beside it.
 
     ``action`` is ``{kind, target, params, metrics?}``; ``result`` is
-    ``{status, code?, latencyMs?, payload}``.
+    ``{status, code?, latencyMs?, payload}``. ``previews`` may set ``params`` or
+    ``result`` to False to store only that commitment, with no redacted copy: a
+    preview is signed, so shredding cannot take it out again.
     """
     for path, v in (
         ("actor.principal", actor.get("principal")),
@@ -93,7 +96,8 @@ def build_receipt(
     if phase not in PHASES:
         raise ValueError(f"phase must be one of {', '.join(PHASES)}")
 
-    params_sealed, params_salt = seal(action.get("params"))
+    previews = previews or {}
+    params_sealed, params_salt = seal(action.get("params"), preview=previews.get("params") is not False)
     act: dict[str, Any] = {"kind": action["kind"], "target": action["target"]}
     # Metrics stay in the clear: budgets are computed from them, and a cap
     # nobody can recompute from the log is not auditable.
@@ -104,7 +108,7 @@ def build_receipt(
     salts: dict[str, str] = {"params": params_salt}
     res: Optional[dict] = None
     if result is not None:
-        payload_sealed, payload_salt = seal(result.get("payload"))
+        payload_sealed, payload_salt = seal(result.get("payload"), preview=previews.get("result") is not False)
         salts["result"] = payload_salt
         res = {"status": result["status"]}
         if result.get("code") is not None:
@@ -151,9 +155,7 @@ def verify_receipt(receipt: Any, keyring: dict) -> list[dict]:
     issues: list[dict] = []
     if receipt.get("v") != RECEIPT_VERSION:
         issues.append({"seq": seq, "kind": "format", "message": f"unsupported receipt version {receipt.get('v')}"})
-    actor = receipt.get("actor") or {}
-    action = receipt.get("action") or {}
-    decision = receipt.get("decision") or {}
+    actor, action, decision = (receipt.get(k) if isinstance(receipt.get(k), dict) else {} for k in ("actor", "action", "decision"))
     for path, v in (
         ("ts", receipt.get("ts")),
         ("actor.principal", actor.get("principal")),
@@ -171,8 +173,9 @@ def verify_receipt(receipt: Any, keyring: dict) -> list[dict]:
     if not isinstance(attest, dict) or attest.get("alg") != "ed25519" or not isinstance(attest.get("sig"), str):
         issues.append({"seq": seq, "kind": "format", "message": "missing or malformed attestation"})
         return issues
-    pub = keyring.get(attest.get("kid"))
-    if not pub:
+    kid = attest.get("kid")
+    pub = keyring.get(kid) if isinstance(kid, str) else None
+    if not isinstance(pub, str):
         issues.append({"seq": seq, "kind": "key", "message": f"no public key for kid {attest.get('kid')}"})
         return issues
     if not verify(pub, receipt_digest(receipt), attest["sig"]):

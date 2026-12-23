@@ -15,12 +15,20 @@ export type Detector = {
      * Extra check to cut false positives.
      */
     confirm?: (m: string) => boolean;
+    /**
+     * False to show nothing of the match. The last four
+     * characters tell one key or card from another; of a short password they
+     * would be half of it.
+     */
+    tail?: boolean;
 };
 /** @type {Detector[]} */
 export declare const DEFAULT_DETECTORS: Detector[];
 export type RedactionFinding = {
     /**
-     * JSON-pointer-ish location, e.g. `args.body.token`.
+     * JSON-pointer-ish location, e.g. `args.body.token`. It is
+     * recorded in the receipt of a refused call, so a secret used as a key is
+     * masked here too.
      */
     path: string;
     type: string;
@@ -34,24 +42,15 @@ export type RedactionResult = {
     findings: RedactionFinding[];
 };
 /**
- * @typedef {object} RedactionFinding
- * @property {string} path   JSON-pointer-ish location, e.g. `args.body.token`.
- * @property {string} type
- * @property {'secret'|'pii'|'financial'} severity
- */
-/**
- * @typedef {object} RedactionResult
- * @property {unknown} value     Deep copy with matches masked.
- * @property {RedactionFinding[]} findings
- */
-/**
- * Walk a value and mask anything a detector claims.
+ * Walk a value and mask anything a detector claims, in keys as well as values:
+ * a map from email address to record has the addresses in its keys.
  *
  * @param {unknown} value
  * @param {object} [opts]
  * @param {Detector[]} [opts.detectors]
  * @param {string[]} [opts.denyKeys]  Keys whose value is masked outright,
- *   whatever it looks like — `password`, `authorization`, and friends.
+ *   whatever it looks like — `password`, `authorization`, and friends. Case,
+ *   dashes, underscores and dots do not matter.
  * @returns {RedactionResult}
  */
 export declare function redact(value: unknown, opts?: {

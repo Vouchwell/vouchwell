@@ -129,72 +129,103 @@ def verify_consistency(
 
 
 class MerkleTree:
-    """Append-only tree with an O(log n) incremental root."""
+    """Append-only tree with cheap roots and proofs.
+
+    Holds the hash of every *complete* subtree: ``_nodes[d][i]`` covers leaves
+    ``i * 2**d`` up to ``(i + 1) * 2**d``. RFC 6962 splits a range at the largest
+    power of two inside it, so the left half is always one of those and only
+    the right edge is left to fold: a root or a proof, at any size the tree has
+    had, takes at most a few times log2(n) hashes rather than all of them.
+    """
 
     def __init__(self, leaves: Sequence[bytes] = ()) -> None:
         self.leaves: list[bytes] = []
-        self._stack: list[tuple[int, bytes]] = []
-        self._levels: list[list[bytes]] | None = None
+        self._nodes: list[list[bytes]] = [self.leaves]
+        #: Folds of the right edge at the current size, by where they start.
+        self._edge: dict[int, bytes] = {}
         for leaf in leaves:
             self.append(leaf)
-
-    def _build_levels(self) -> list[list[bytes]]:
-        """Every level of the full tree, bottom up; an odd node rises unpaired.
-
-        Makes a full-size inclusion proof O(log n) rather than O(n), which is
-        the difference between exporting a large log in seconds or in hours.
-        """
-        if self._levels is None:
-            levels = [list(self.leaves)]
-            while len(levels[-1]) > 1:
-                below = levels[-1]
-                levels.append(
-                    [node_hash(below[i], below[i + 1]) if i + 1 < len(below) else below[i] for i in range(0, len(below), 2)]
-                )
-            self._levels = levels
-        return self._levels
 
     @property
     def size(self) -> int:
         return len(self.leaves)
 
     def append(self, h: bytes) -> int:
+        at = len(self.leaves)
         self.leaves.append(h)
-        self._levels = None
-        self._stack.append((1, h))
-        while len(self._stack) > 1 and self._stack[-1][0] == self._stack[-2][0]:
-            (ls, lh), (rs, rh) = self._stack[-2], self._stack[-1]
-            self._stack[-2:] = [(ls + rs, node_hash(lh, rh))]
-        return len(self.leaves) - 1
+        self._edge.clear()
+        # An odd index completes a pair, whose parent may complete one in turn.
+        i, d = at, 0
+        while i & 1:
+            if len(self._nodes) == d + 1:
+                self._nodes.append([])
+            level = self._nodes[d]
+            self._nodes[d + 1].append(node_hash(level[i - 1], level[i]))
+            i >>= 1
+            d += 1
+        return at
+
+    def _range(self, lo: int, hi: int) -> bytes:
+        """The root over leaves ``lo`` to ``hi``, a range RFC 6962's splitting makes."""
+        n = hi - lo
+        if n & (n - 1) == 0:
+            return self._nodes[n.bit_length() - 1][lo // n]
+        edge = hi == len(self.leaves)
+        if edge and lo in self._edge:
+            return self._edge[lo]
+        k = _split_point(n)
+        h = node_hash(self._range(lo, lo + k), self._range(lo + k, hi))
+        if edge:
+            self._edge[lo] = h
+        return h
+
+    def _check_size(self, size: int) -> None:
+        if not isinstance(size, int) or size < 0 or size > len(self.leaves):
+            raise IndexError(f"size {size} out of range for tree of {len(self.leaves)}")
 
     @property
     def root(self) -> bytes:
-        if not self._stack:
-            return EMPTY_ROOT
-        acc = self._stack[-1][1]
-        for _, h in reversed(self._stack[:-1]):
-            acc = node_hash(h, acc)
-        return acc
+        return self.root_at(len(self.leaves))
 
     def root_at(self, size: int) -> bytes:
-        if size < 0 or size > len(self.leaves):
-            raise IndexError(f"size {size} out of range for tree of {len(self.leaves)}")
-        return merkle_root(self.leaves[:size])
+        self._check_size(size)
+        return self._range(0, size) if size else EMPTY_ROOT
 
     def inclusion_proof(self, index: int, tree_size: int | None = None) -> list[bytes]:
-        if tree_size is not None and tree_size != len(self.leaves):
-            return inclusion_proof(self.leaves[:tree_size], index)
-        if not isinstance(index, int) or index < 0 or index >= len(self.leaves):
-            raise IndexError(f"leaf index {index} out of range for {len(self.leaves)} leaves")
-        levels = self._build_levels()
-        proof, i = [], index
-        for level in levels[:-1]:
-            sibling = i ^ 1
-            if sibling < len(level):
-                proof.append(level[sibling])
-            i >>= 1
+        n = len(self.leaves) if tree_size is None else tree_size
+        self._check_size(n)
+        if not isinstance(index, int) or index < 0 or index >= n:
+            raise IndexError(f"leaf index {index} out of range for {n} leaves")
+        proof, lo, hi = [], 0, n
+        while hi - lo > 1:
+            mid = lo + _split_point(hi - lo)
+            if index < mid:
+                proof.append(self._range(mid, hi))
+                hi = mid
+            else:
+                proof.append(self._range(lo, mid))
+                lo = mid
+        proof.reverse()  # walked from the root down; read from the leaf up
         return proof
 
     def consistency_proof(self, from_size: int, to_size: int | None = None) -> list[bytes]:
         n = len(self.leaves) if to_size is None else to_size
-        return consistency_proof(self.leaves[:n], from_size)
+        self._check_size(n)
+        if not isinstance(from_size, int) or from_size < 0 or from_size > n:
+            raise IndexError(f"from_size {from_size} out of range for {n} leaves")
+        if from_size in (0, n):
+            return []
+        proof, lo, hi, send_last = [], 0, n, False
+        while from_size != hi:
+            mid = lo + _split_point(hi - lo)
+            if from_size <= mid:
+                proof.append(self._range(mid, hi))
+                hi = mid
+            else:
+                proof.append(self._range(lo, mid))
+                lo = mid
+                send_last = True  # the old root is no longer a subtree here
+        if send_last:
+            proof.append(self._range(lo, hi))
+        proof.reverse()
+        return proof
