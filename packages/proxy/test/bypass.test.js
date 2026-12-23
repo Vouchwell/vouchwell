@@ -152,9 +152,15 @@ test('failing to record an answer does not end the proxy or keep it from the age
 });
 
 test('a command that cannot be started is an exit code, not a crash', async () => {
-  const r = await through('', { command: 'no-such-command-anywhere', args: [] });
+  const r = await through('', { command: path.join(dir, 'no-such-server.exe'), args: [] });
   assert.equal(r.code, 127);
-  assert.match(r.err, /could not start "no-such-command-anywhere"/);
+  assert.match(r.err, /could not start ".*no-such-server\.exe"/);
+
+  // A bare name goes by PATH. On Windows one that is not there is left for
+  // cmd.exe to report (see launchSpec), in its own words and with its own code.
+  const bare = await through('', { command: 'no-such-command-anywhere', args: [] });
+  assert.equal(bare.code, process.platform === 'win32' ? 1 : 127);
+  assert.match(bare.err, /no-such-command-anywhere/);
 });
 
 test('the proxy leaves when its server does, though the client has not', async () => {
