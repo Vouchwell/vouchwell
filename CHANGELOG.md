@@ -5,9 +5,12 @@ up to 0.5.0 `proofwire` and `@proof_wire/*` — release together at the same ver
 
 ## Unreleased
 
+## 0.9.0 — 2026-12-24
+
 A review of the whole codebase. **Anyone running a hub or a witness for more
-than one organisation should upgrade**: the first two entries let one
-organisation act as another's people, and let a witness sign two histories.
+than one organisation should upgrade**: in 0.8.5 and earlier, one organisation's
+admin could sign in as another's people, and a witness could be made to sign two
+histories.
 
 What may need a change on your side:
 
