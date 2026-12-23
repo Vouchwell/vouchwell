@@ -2,17 +2,39 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
 const short = (h, n = 12) => (h ? esc(h.slice(0, n)) + '…' : '—');
 
-let state = { entries: [], selected: null, open: new Set() };
+const state = { entries: [], selected: null, open: new Set() };
+
+/** Rows in the page at once. A log can hold a hundred thousand; a browser table cannot. */
+const SHOWN = 300;
+
+/** The version of the log last drawn. Unchanged, the page is left alone, and so is whatever is being read or selected on it. */
+let drawn = null;
 
 async function load() {
-  const data = await (await fetch('/api/log')).json();
+  let data;
+  try {
+    const res = await fetch('/api/log');
+    if (!res.ok) throw new Error(`the dashboard answered ${res.status}; its terminal says why`);
+    const version = res.headers.get('etag');
+    if (version && version === drawn) return;
+    data = await res.json();
+    drawn = version;
+  } catch (err) {
+    // Said, rather than left at "checking…", or worse at the last "verified".
+    drawn = null;
+    $('verdict').className = 'verdict bad';
+    $('verdict').textContent = '✗ cannot read the log';
+    $('alert').innerHTML = `<div class="banner bad"><b>The log cannot be read.</b> ${esc(err.message)}. Trying again every few seconds.</div>`;
+    return;
+  }
+
   state.entries = data.entries;
   const never = [...data.unfinished.unfinished, ...data.unfinished.abandoned];
   state.open = new Set(never.map((u) => u.seq));
 
   $('s-log').textContent = data.log;
-  $('s-size').textContent = data.size;
-  $('s-blocked').textContent = data.entries.filter((e) => e.outcome !== 'allow').length;
+  $('s-size').textContent = data.size.toLocaleString();
+  $('s-blocked').textContent = data.entries.filter((e) => e.outcome !== 'allow').length.toLocaleString();
   $('s-root').textContent = data.root.slice(0, 12) + '…';
   $('s-root').title = data.root;
 
@@ -20,6 +42,10 @@ async function load() {
   v.className = 'verdict ' + (data.audit.ok ? 'ok' : 'bad');
   v.textContent = data.audit.ok ? '✓ verified' : `✗ ${data.audit.issues.length} problem(s)`;
 
+  const problems = data.audit.issues.slice(0, 50)
+    .map((i) => esc(`${i.kind}${i.seq !== undefined ? ` @ ${i.seq}` : ''}: ${i.message}`)).join('<br>');
+  // A write cut short is the one finding with an innocent cause.
+  const onlyTorn = data.audit.torn && data.audit.issues.length === 1;
   $('alert').innerHTML = data.audit.ok
     ? (data.checkpoints.length === 0
         ? `<div class="banner">No checkpoints yet. A signed checkpoint is what lets an outside party detect a later rewrite — one is written when a proxy session ends.</div>`
@@ -28,9 +54,8 @@ async function load() {
           `The recorder stopped while they were out, so whether they took effect is not in the log: ` +
           `check each with the system it called. Choose <i>never finished</i> below to list them.</div>`
         : '')
-    : `<div class="banner bad"><b>This log has been altered since it was written.</b><br>` +
-      data.audit.issues.map((i) => esc(`${i.kind}${i.seq !== undefined ? ` @ ${i.seq}` : ''}: ${i.message}`)).join('<br>') +
-      `</div>`;
+    : `<div class="banner bad"><b>${onlyTorn ? 'The last write to this log was cut short.' : 'This log has been altered since it was written.'}</b><br>${problems}` +
+      (data.audit.issues.length > 50 ? `<br>…and ${esc(data.audit.issues.length - 50)} more` : '') + `</div>`;
 
   render();
 }
@@ -50,13 +75,21 @@ function render() {
     return [e.target, e.principal, e.reason, e.agent].join(' ').toLowerCase().includes(q);
   });
 
-  $('rows').innerHTML = list.length === 0
+  // Newest first: what just happened is what someone opens this to see.
+  const shown = list.slice(-SHOWN).reverse();
+  const focused = document.activeElement?.closest?.('.row')?.dataset.seq;
+  let day = '';
+  $('rows').innerHTML = (shown.length === 0
     ? '<div class="empty">Nothing matches.</div>'
-    : list.map((e) => `
-      <div class="row" role="option" data-seq="${esc(e.seq)}" aria-selected="${state.selected === e.seq}">
+    : shown.map((e) => {
+        const date = String(e.ts).slice(0, 10);
+        const heading = date === day ? '' : `<div class="day">${esc(date)} UTC</div>`;
+        day = date;
+        return `${heading}
+      <button type="button" class="row" data-seq="${esc(e.seq)}" aria-pressed="${state.selected === e.seq}" title="${esc(e.ts)}">
         <span class="seq">${esc(e.seq)}</span>
-        <span class="time">${esc(e.ts.slice(11, 19))}</span>
-        <span>${e.wouldBe
+        <span class="time">${esc(String(e.ts).slice(11, 19))}</span>
+        <span class="outcome">${e.wouldBe
           ? `<span class="pill escalate" title="monitor mode: ran, not enforced">would ${esc(e.wouldBe)}</span>`
           : `<span class="pill ${esc(e.outcome)}">${esc(e.outcome)}</span>`}</span>
         <span class="target">${esc(e.target)}
@@ -66,20 +99,35 @@ function render() {
         <span class="meta">${
           e.outcome === 'allow' && !(e.wouldBe && !e.status)
             ? esc(e.status ?? '—') + (e.latencyMs != null ? ` · ${esc(e.latencyMs)}ms` : '')
-            : esc((e.reason ?? '').slice(0, 44))
+            : esc((e.reason ?? '').slice(0, 80))
         }</span>
-      </div>`).join('');
-
-  for (const row of document.querySelectorAll('.row')) {
-    row.onclick = () => select(Number(row.dataset.seq));
-  }
+      </button>`;
+      }).join('')) + (list.length > shown.length
+    ? `<div class="more">The latest ${esc(shown.length)} of ${esc(list.length.toLocaleString())}. Filter to reach older ones, or use <code>vw log</code>.</div>`
+    : '');
+  if (focused !== undefined) document.querySelector(`.row[data-seq="${Number(focused)}"]`)?.focus({ preventScroll: true });
 }
+
+$('rows').addEventListener('click', (event) => {
+  const row = event.target.closest('.row');
+  if (row) select(Number(row.dataset.seq));
+});
 
 async function select(seq) {
   state.selected = seq;
   render();
   if (!Number.isInteger(seq) || seq < 0) return;
-  const { receipt, proof } = await (await fetch(`/api/entry/${seq}`)).json();
+  let receipt;
+  let proof;
+  try {
+    const res = await fetch(`/api/entry/${seq}`);
+    if (!res.ok) throw new Error(`the dashboard answered ${res.status}`);
+    ({ receipt, proof } = await res.json());
+  } catch (err) {
+    $('detail').innerHTML = `<div class="empty">Receipt ${esc(seq)} could not be read: ${esc(err.message)}.</div>`;
+    return;
+  }
+  if (state.selected !== seq) return; // another was chosen while this one loaded
   const d = receipt.decision;
 
   $('detail').innerHTML = `
@@ -92,6 +140,7 @@ async function select(seq) {
           : ''}</dd>
       <dt>reason</dt><dd>${esc(d.reason ?? '—')}</dd>
       <dt>rules</dt><dd>${(d.rules ?? []).map((r) => `<span class="chip">${esc(r)}</span>`).join('') || '—'}</dd>
+      ${d.declined ? `<dt>declined by</dt><dd>${esc(d.declined.by)}${d.declined.note ? ` — ${esc(d.declined.note)}` : ''}</dd>` : ''}
       ${d.approval ? `<dt>approved by</dt><dd>${esc(d.approval.by)}${d.approval.note ? ` — ${esc(d.approval.note)}` : ''}</dd>` : ''}
       <dt>when</dt><dd>${esc(receipt.ts)}</dd>
       <dt>agent</dt><dd>${esc(receipt.actor.agent)}</dd>
@@ -106,7 +155,9 @@ async function select(seq) {
       ? `<p style="color:var(--muted);font-size:12px;margin:0 0 6px">
            Masked before storage: ${receipt.action.params.redacted.map((t) => `<span class="chip">${esc(t)}</span>`).join('')}
          </p>` : ''}
-    <pre>${esc(JSON.stringify(receipt.action.params.preview, null, 2))}</pre>
+    ${receipt.action.params.preview === undefined
+      ? '<p style="color:var(--muted);font-size:12px">None: this log records commitments only.</p>'
+      : `<pre>${esc(JSON.stringify(receipt.action.params.preview, null, 2))}</pre>`}
     <p style="color:var(--muted);font-size:12px">
       The log holds a salted commitment, not the payload:
       <code>${short(receipt.action.params.hash, 20)}</code> over ${esc(receipt.action.params.size)} bytes.

@@ -54,15 +54,28 @@
   }
   input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
   .row {
-    display: grid; grid-template-columns: 52px 74px 82px minmax(0,1fr) auto;
+    display: grid; grid-template-columns: 52px 74px minmax(82px, max-content) minmax(0,1fr) minmax(0, max-content);
     gap: 10px; align-items: baseline; padding: 9px 10px; border-radius: 8px;
     cursor: pointer; border: 1px solid transparent;
+    width: 100%; background: none; color: inherit; font: inherit; text-align: left;
   }
   .row:hover { background: var(--panel); }
-  .row[aria-selected="true"] { background: var(--panel-2); border-color: var(--line); }
+  .row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .row[aria-pressed="true"] { background: var(--panel-2); border-color: var(--line); }
   .row .seq, .row .time { color: var(--muted); font-family: var(--mono); font-size: 12px; }
   .row .target { font-family: var(--mono); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .row .meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .row .meta { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .day { color: var(--muted); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px; padding: 14px 10px 4px; }
+  .more { color: var(--muted); font-size: 12.5px; padding: 12px 10px; }
+  @media (max-width: 640px) {
+    /* What happened and to what on one line; the detail, which is a sentence when it matters, under it. */
+    .row { grid-template-columns: 34px max-content minmax(0,1fr) max-content; gap: 4px 8px; }
+    .row .time { grid-column: 4; grid-row: 1; }
+    .row .outcome { grid-column: 2; grid-row: 1; }
+    .row .target { grid-column: 3; grid-row: 1; }
+    .row .meta { grid-column: 2 / -1; white-space: normal; }
+    .filters > * { flex: 1 1 100%; }
+  }
   .pill { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; text-transform: uppercase; letter-spacing: .4px; white-space: nowrap; }
   .allow { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
   .deny { background: color-mix(in srgb, var(--deny) 18%, transparent); color: var(--deny); }
@@ -93,32 +106,32 @@
   <div class="stat"><b id="s-size">—</b><i>receipts</i></div>
   <div class="stat"><b id="s-blocked">—</b><i>blocked</i></div>
   <div class="stat"><b id="s-root" class="hash">—</b><i>merkle root</i></div>
-  <div class="verdict" id="verdict">checking…</div>
+  <div class="verdict" id="verdict" role="status">checking…</div>
 </header>
 
 <main>
   <section>
     <div id="alert"></div>
     <div class="filters">
-      <input id="q" placeholder="filter by tool, principal or reason…" style="flex:1">
-      <select id="outcome">
+      <input id="q" type="search" aria-label="Filter by tool, principal or reason" placeholder="filter by tool, principal or reason…" style="flex:1">
+      <select id="outcome" aria-label="Outcome">
         <option value="">all outcomes</option>
         <option value="deny">blocked only</option>
         <option value="allow">allowed only</option>
         <option value="would">would block (monitor mode)</option>
         <option value="unfinished">never finished</option>
       </select>
-      <select id="phase">
+      <select id="phase" aria-label="Phase">
         <option value="">all phases</option>
         <option value="intent">intent</option>
         <option value="outcome">outcome</option>
         <option value="atomic">atomic</option>
       </select>
     </div>
-    <div id="rows"></div>
+    <div id="rows" aria-label="Receipts, newest first"></div>
   </section>
 
-  <aside id="detail"><div class="empty">Select a receipt to inspect its proof.</div></aside>
+  <aside id="detail" aria-label="Receipt"><div class="empty">Select a receipt to inspect its proof.</div></aside>
 </main>
 
 <script type="module" src="app.js"></script>
