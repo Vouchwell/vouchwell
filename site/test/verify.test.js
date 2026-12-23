@@ -10,6 +10,10 @@ import {
   canonicalize as coreCanonicalize,
   generateIdentity,
   cosign,
+  buildReceipt,
+  signReceipt,
+  entryHash,
+  signCheckpoint,
 } from '@vouchwell/core';
 import * as web from '../verify.js';
 
@@ -300,6 +304,54 @@ for (const [label, mutate] of ATTACKS) {
     assert.ok(w.issues.length > 0);
   });
 }
+
+/** A one-entry log whose receipt and checkpoint are really signed, then shaped as asked. */
+function signedOddly({ receipt = (/** @type {any} */ r) => r, checkpoint = (/** @type {any} */ b) => b }) {
+  const { identity } = generateIdentity();
+  const { body } = buildReceipt({
+    log: 'lg_odd', seq: 0, prev: '0'.repeat(64),
+    actor: { agent: 'a', runtime: 'r', session: 's', principal: 'p' },
+    action: { kind: 'tool_call', target: 't', params: {} }, decision: { outcome: 'allow', policy: 'none', rules: [] },
+  });
+  const signed = signReceipt(identity, receipt(clone(body)));
+  const leaf = entryHash(signed);
+  const cp = signCheckpoint(identity, checkpoint({ v: 1, log: 'lg_odd', size: 1, root: leaf, head: leaf, ts: '2026-01-01T00:00:00.000Z' }));
+  return {
+    v: 1, kind: 'vouchwell.bundle', log: 'lg_odd', treeSize: 1, root: leaf, head: leaf, partial: false,
+    keyring: { [identity.kid]: identity.publicKey }, checkpoints: [cp], entries: [{ receipt: signed, proof: [] }],
+  };
+}
+
+test('what is validly signed but malformed is refused by both', async () => {
+  // Mutating a bundle breaks its signatures, which hides whether the two
+  // check anything else. These are signed after being changed.
+  assert.equal((await agree(signedOddly({}), {}, 'control')).c.ok, true);
+  const without = (/** @type {string} */ part, /** @type {string} */ field) => (/** @type {any} */ r) => { delete r[part][field]; return r; };
+  for (const [part, field] of [['actor', 'principal'], ['actor', 'agent'], ['actor', 'session'], ['action', 'kind'], ['action', 'target'], ['decision', 'outcome']]) {
+    const { c } = await agree(signedOddly({ receipt: without(part, field) }), {}, `no ${part}.${field}`);
+    assert.equal(c.ok, false, `${part}.${field}`);
+  }
+  for (const over of [{ phase: 'later' }, { ts: '' }, { actor: null }, { v: 2 }]) {
+    assert.equal((await agree(signedOddly({ receipt: (r) => ({ ...r, ...over }) }), {}, JSON.stringify(over))).c.ok, false);
+  }
+  for (const over of [
+    { size: '1' }, { size: 1.5 }, { size: -1 }, { size: null }, { root: 'xyz' }, { head: 7 }, { ts: 0 }, { log: 'lg_other' }, { log: '' }, { v: 2 },
+  ]) {
+    assert.equal((await agree(signedOddly({ checkpoint: (b) => ({ ...b, ...over }) }), {}, JSON.stringify(over))).c.ok, false, JSON.stringify(over));
+  }
+});
+
+test('pinning the log\'s own key gives the same verdict in both', async () => {
+  const [kid] = [...new Set(SAMPLE.entries.map((/** @type {any} */ e) => e.receipt.attest.kid))];
+  const key = SAMPLE.keyring[/** @type {string} */ (kid)];
+  const cases = /** @type {[any, boolean][]} */ ([
+    [{ [/** @type {string} */ (kid)]: key }, true], [{ 'any-name': key }, true],
+    [{ [/** @type {string} */ (kid)]: other().publicKey }, false], [{}, false], [null, false],
+  ]);
+  for (const [trustedLogKeys, ok] of cases) {
+    assert.equal((await agree(SAMPLE, { trustedLogKeys }, JSON.stringify(trustedLogKeys))).c.ok, ok);
+  }
+});
 
 test('removing a witness only matters once a policy demands one', async () => {
   const bundle = clone(SAMPLE);

@@ -438,8 +438,13 @@ Bash(git push --force origin main)
     <div class="cheat-note" id="cheat-note" hidden></div>
 
     <details class="trust" id="trust-details">
-      <summary>What you already trust <span class="dim" style="font-weight:400">— expected root, witness keys</span></summary>
+      <summary>What you already trust <span class="dim" style="font-weight:400">— the log's key, a root, witness keys</span></summary>
       <div class="trust-body">
+        <div class="wide">
+          <label for="log-key">The log's own key</label>
+          <input id="log-key" type="text" spellcheck="false" autocomplete="off" placeholder="the public key its owner published (vw keys prints it)">
+          <small>Without this, a bundle proves someone signed it, not who: anyone can sign a history of their own with a fresh key and ship that key alongside.</small>
+        </div>
         <div class="wide">
           <label for="expect-root">Expected root</label>
           <input id="expect-root" type="text" spellcheck="false" autocomplete="off" placeholder="a root you got from a witness, or from an earlier export">

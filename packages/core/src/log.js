@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { canonicalize, canonicalBytes } from './canonical.js';
 import { hex, unhex } from './hash.js';
 import { MerkleTree, leafHash, verifyInclusion, verifyConsistency } from './merkle.js';
-import { generateIdentity, identityFromPem, identityFromPublicKey } from './keys.js';
+import { generateIdentity, identityFromPem, identityFromPublicKey, verify } from './keys.js';
 import {
   buildReceipt,
   signReceipt,
@@ -14,8 +14,9 @@ import {
   openSeal,
   GENESIS_PREV,
 } from './receipt.js';
-import { buildCheckpoint, signCheckpoint, verifyCheckpoint } from './checkpoint.js';
+import { buildCheckpoint, checkpointDigest, signCheckpoint, verifyCheckpoint } from './checkpoint.js';
 import { withLock } from './lock.js';
+import { appendLine, ignoreSecrets, mendTail, readRows, replaceFile } from './files.js';
 
 /** Bundle kinds this verifier accepts: the current one, and the one written before the rename. */
 const BUNDLE_KINDS = new Set(['vouchwell.bundle', 'proofwire.bundle']);
@@ -32,6 +33,7 @@ const BUNDLE_KINDS = new Set(['vouchwell.bundle', 'proofwire.bundle']);
  *   checkpoints.jsonl  signed tree heads, append-only
  *   salts.jsonl        commitment salts — the only file holding anything
  *                      sensitive, and the one you delete to crypto-shred
+ *   .gitignore         keeps key.pem and salts.jsonl out of a commit
  *
  * Writes are synchronous on purpose. An audit log that returns before the
  * record is durable will, on the one day it matters, be missing the record
@@ -46,15 +48,6 @@ const FILES = {
   checkpoints: 'checkpoints.jsonl',
   salts: 'salts.jsonl',
 };
-
-/**
- * @param {string} file
- * @returns {string[]} Non-empty lines.
- */
-function readLines(file) {
-  if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim() !== '');
-}
 
 /**
  * How long a strict read waits for a last line that is not yet JSON to be
@@ -83,6 +76,15 @@ function unfinishedLine(buf) {
   }
 }
 
+/** A log whose last line was never finished. */
+class TornLine extends Error {
+  /** @param {string} message @param {number} bytes */
+  constructor(message, bytes) {
+    super(message);
+    this.bytes = bytes;
+  }
+}
+
 export class ProofLog {
   /**
    * @param {string} dir
@@ -105,6 +107,13 @@ export class ProofLog {
     this.head = state.head;
     /** Bytes of entries.jsonl this instance has read, so `refresh` reads only what is new. */
     this._bytes = state.bytes ?? 0;
+    /**
+     * An unfinished last line in entries.jsonl: `savedTo` where it was moved,
+     * when this instance may write; null where it is still in place, which
+     * `audit` then reports.
+     * @type {{ bytes: number, savedTo: string | null } | null}
+     */
+    this.torn = null;
   }
 
   /**
@@ -119,7 +128,17 @@ export class ProofLog {
     if (fs.existsSync(path.join(dir, FILES.config))) {
       throw new Error(`a Vouchwell log already exists at ${dir}`);
     }
+    // No config, but receipts: a log that lost one small file, not an empty
+    // place for a new one. Carrying on would write over all of it, key and
+    // evidence both, and deleting config.json would be a way to have it done.
+    if ((fs.statSync(path.join(dir, FILES.entries), { throwIfNoEntry: false })?.size ?? 0) > 0) {
+      throw new Error(
+        `${dir} holds a log with receipts in it but no ${FILES.config}. Restore ${FILES.config} ` +
+          `from a backup or version control; nothing here has been changed`,
+      );
+    }
     fs.mkdirSync(dir, { recursive: true });
+    ignoreSecrets(dir);
 
     const { identity, privateKeyPem } = generateIdentity();
     const config = {
@@ -128,7 +147,6 @@ export class ProofLog {
       kid: identity.kid,
     };
 
-    fs.writeFileSync(path.join(dir, FILES.config), JSON.stringify(config, null, 2) + '\n');
     // 0600 is advisory on Windows but correct and enforced on POSIX.
     fs.writeFileSync(path.join(dir, FILES.key), privateKeyPem, { mode: 0o600 });
     fs.writeFileSync(
@@ -138,6 +156,9 @@ export class ProofLog {
     fs.writeFileSync(path.join(dir, FILES.entries), '');
     fs.writeFileSync(path.join(dir, FILES.checkpoints), '');
     fs.writeFileSync(path.join(dir, FILES.salts), '', { mode: 0o600 });
+    // Last, since it is what makes the directory a log: a crash before here
+    // leaves something `create` starts over on, not half a log.
+    fs.writeFileSync(path.join(dir, FILES.config), JSON.stringify(config, null, 2) + '\n');
 
     return ProofLog.open(dir);
   }
@@ -180,8 +201,26 @@ export class ProofLog {
 
     const log = new ProofLog(dir, { config, identity, keyring, entries, tree, head, bytes: 0 });
     // Strict on open: a last line with no newline is read too, and one that
-    // is not JSON is an error, so nothing in the file escapes verification.
-    log.refresh({ strict: true });
+    // is not JSON is reported, so nothing in the file escapes verification.
+    try {
+      log.refresh({ strict: true });
+    } catch (err) {
+      if (!(err instanceof TornLine)) throw err;
+      // A writer died, or its disk filled, partway through a line. The
+      // receipts before it are whole. A log being opened to write moves the
+      // fragment aside and carries on: refusing would leave an agent unable
+      // to record anything until someone edited the file by hand. One being
+      // read is left as it is, and `audit` says so.
+      if (opts.readOnly) {
+        log.torn = { bytes: err.bytes, savedTo: null };
+        log.refresh();
+      } else {
+        withLock(dir, () => {
+          log.torn = mendTail(path.join(dir, FILES.entries));
+          log.refresh({ strict: true });
+        });
+      }
+    }
     return log;
   }
 
@@ -212,6 +251,18 @@ export class ProofLog {
         Atomics.wait(NAP, 0, 0, 10);
         buf = this._unread() ?? buf;
       }
+      if (unfinishedLine(buf)) {
+        const start = buf.lastIndexOf(0x0a) + 1;
+        // Everything before it is read first, so a line broken further up is
+        // reported as that.
+        for (const [i, line] of buf.subarray(0, start).toString('utf8').split('\n').entries()) {
+          if (line.trim() !== '') parseEntry(line, this.entries.length + i + 1);
+        }
+        throw new TornLine(
+          `entries.jsonl in ${this.dir} ends in a line that was never finished (${buf.length - start} bytes)`,
+          buf.length - start,
+        );
+      }
     }
     // Whole lines only, unless strict: a fragment after the last newline is
     // normally a line another writer has not finished writing.
@@ -225,12 +276,7 @@ export class ProofLog {
     for (const line of buf.subarray(0, end).toString('utf8').split('\n')) {
       if (line.trim() === '') continue;
       lineNo++;
-      let receipt;
-      try {
-        receipt = JSON.parse(line);
-      } catch (err) {
-        throw new Error(`entries.jsonl line ${lineNo} is not valid JSON: ${/** @type {Error} */ (err).message}`);
-      }
+      const receipt = parseEntry(line, lineNo);
       this.entries.push(receipt);
       this.tree.append(leafHash(canonicalBytes(receipt)));
       this.head = entryHash(receipt);
@@ -310,9 +356,21 @@ export class ProofLog {
       throw new Error('log is open read-only; cannot append');
     }
     return withLock(this.dir, () => {
-      this.refresh();
+      this._catchUp();
       return this._append(args);
     });
+  }
+
+  /**
+   * Bring this instance level with the file before writing to it: finish or
+   * set aside a line a dead writer left, then read what others added. Holding
+   * the lock, so nobody is still writing that line.
+   * @private
+   */
+  _catchUp() {
+    const torn = mendTail(path.join(this.dir, FILES.entries));
+    if (torn) this.torn = torn;
+    this.refresh();
   }
 
   /** @param {Parameters<ProofLog['append']>[0]} args @private */
@@ -327,21 +385,19 @@ export class ProofLog {
 
     // Durable before in-memory: if the process dies mid-append we would rather
     // have an entry on disk that memory never saw than the reverse.
-    const line = canonicalize(receipt) + '\n';
-    fs.appendFileSync(path.join(this.dir, FILES.entries), line);
-    this._bytes += Buffer.byteLength(line);
-    // Salts go to their own file so it can be destroyed independently. They
-    // are written second: a receipt without its salt is merely unopenable, a
-    // salt without its receipt is a dangling secret.
-    fs.appendFileSync(
-      path.join(this.dir, FILES.salts),
-      canonicalize({ seq: receipt.seq, ...salts }) + '\n',
-      { mode: 0o600 },
-    );
-
+    this._bytes += appendLine(path.join(this.dir, FILES.entries), canonicalize(receipt));
+    // And in memory before anything else can fail. If writing the salts did
+    // (a disk that filled in between), an instance that had not counted this
+    // receipt would give its number to the next one.
     this.entries.push(receipt);
     this.tree.append(leafHash(canonicalBytes(receipt)));
     this.head = entryHash(receipt);
+    // Salts go to their own file so it can be destroyed independently. They
+    // are written second: a receipt without its salt is merely unopenable, a
+    // salt without its receipt is a dangling secret.
+    const saltsFile = path.join(this.dir, FILES.salts);
+    mendTail(saltsFile, { keep: false });
+    appendLine(saltsFile, canonicalize({ seq: receipt.seq, ...salts }), { mode: 0o600 });
     return receipt;
   }
 
@@ -353,7 +409,7 @@ export class ProofLog {
   checkpoint() {
     return withLock(this.dir, () => {
       // Signed over the log as it is on disk, other writers' entries included.
-      this.refresh();
+      this._catchUp();
       const body = buildCheckpoint({
         log: this.config.log,
         size: this.size,
@@ -361,14 +417,16 @@ export class ProofLog {
         head: this.head,
       });
       const cp = signCheckpoint(this.identity, body, 'log');
-      fs.appendFileSync(path.join(this.dir, FILES.checkpoints), canonicalize(cp) + '\n');
+      const file = path.join(this.dir, FILES.checkpoints);
+      mendTail(file);
+      appendLine(file, canonicalize(cp));
       return cp;
     });
   }
 
   /** @returns {import('./checkpoint.js').Checkpoint[]} */
   checkpoints() {
-    return readLines(path.join(this.dir, FILES.checkpoints)).map((l) => JSON.parse(l));
+    return readRows(path.join(this.dir, FILES.checkpoints));
   }
 
   /**
@@ -379,6 +437,11 @@ export class ProofLog {
    * signature is the evidence, and it has to be in the file that gets exported.
    * The checkpoint body is unchanged, so every existing signature over it stays
    * valid; only the signature set grows.
+   *
+   * It has to be a witness's, and is checked against that witness's key when
+   * the log holds it (`trustKey`). Signatures arrive from parties this log does
+   * not control, and one naming the log's own key would otherwise replace the
+   * log's signature on its checkpoint, which then reads as tampering.
    *
    * @param {number} size
    * @param {import('./checkpoint.js').Signature} signature
@@ -396,11 +459,18 @@ export class ProofLog {
     if (!target) {
       throw new Error(`no checkpoint at size ${size} in this log`);
     }
+    if (signature?.role !== 'witness' || signature.kid === this.config.kid) {
+      throw new Error('only a witness\'s signature can be added to a checkpoint');
+    }
+    const publicKey = Object.hasOwn(this.keyring, signature.kid) ? this.keyring[signature.kid] : undefined;
+    if (publicKey !== undefined && !verify(publicKey, checkpointDigest(target.body), signature.sig)) {
+      throw new Error(`the signature from witness ${signature.kid} does not verify over the checkpoint at size ${size}`);
+    }
     // Replacing by kid keeps this idempotent: re-witnessing the same root
     // updates the signature rather than accumulating duplicates.
     target.sigs = [...target.sigs.filter((s) => s.kid !== signature.kid), signature];
 
-    fs.writeFileSync(file, all.map((cp) => canonicalize(cp)).join('\n') + '\n');
+    replaceFile(file, all.map((cp) => canonicalize(cp)).join('\n') + '\n');
     return target;
   }
 
@@ -411,8 +481,7 @@ export class ProofLog {
    * @returns {{ params?: string, result?: string }}
    */
   saltsFor(seq) {
-    for (const line of readLines(path.join(this.dir, FILES.salts))) {
-      const row = JSON.parse(line);
+    for (const row of readRows(path.join(this.dir, FILES.salts))) {
       if (row.seq === seq) {
         const { seq: _drop, ...salts } = row;
         return salts;
@@ -460,8 +529,8 @@ export class ProofLog {
       const doomed = new Set(this.entries.filter(predicate).map((r) => r.seq));
       if (doomed.size === 0) return 0;
       const file = path.join(this.dir, FILES.salts);
-      const kept = readLines(file).filter((l) => !doomed.has(JSON.parse(l).seq));
-      fs.writeFileSync(file, kept.length ? kept.join('\n') + '\n' : '', { mode: 0o600 });
+      const kept = readRows(file).filter((row) => !doomed.has(row.seq));
+      replaceFile(file, kept.map((row) => canonicalize(row) + '\n').join(''), { mode: 0o600 });
       return doomed.size;
     });
   }
@@ -469,17 +538,28 @@ export class ProofLog {
   /**
    * Register another party's public key so their signatures verify here.
    *
+   * The key id has to be the key's own. It arrives from a witness's server as
+   * often as from a person, and a pair that named this log's key id with
+   * another key would leave every receipt here failing to verify.
+   *
    * @param {string} kid
    * @param {string} publicKey  base64url
    */
   trustKey(kid, publicKey) {
+    let derived;
+    try {
+      derived = identityFromPublicKey(publicKey).kid;
+    } catch {
+      throw new Error('that is not a public key: expected a raw 32-byte Ed25519 key in base64url');
+    }
+    if (derived !== kid) throw new Error(`${kid} is not the id of that public key, which is ${derived}`);
     withLock(this.dir, () => {
       // Merged into the file as it is now, so a key another process added
       // since this one opened the log is kept.
       const file = path.join(this.dir, FILES.keyring);
       const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'));
       this.keyring = { ...onDisk, ...this.keyring, [kid]: publicKey };
-      fs.writeFileSync(file, JSON.stringify(this.keyring, null, 2) + '\n');
+      replaceFile(file, JSON.stringify(this.keyring, null, 2) + '\n');
     });
   }
 
@@ -513,6 +593,14 @@ export class ProofLog {
   audit() {
     const chain = verifyChain(this.entries, this.keyring);
     const issues = [...chain.issues];
+    if (this.torn && this.torn.savedTo === null) {
+      issues.push({
+        kind: 'format',
+        message:
+          `entries.jsonl ends in a line that was never finished (${this.torn.bytes} bytes), as a crash or a full ` +
+          `disk leaves. The next process to write to this log moves it to ${FILES.entries}.torn and carries on`,
+      });
+    }
 
     // Every entry must actually sit where the tree says it does.
     for (let i = 0; i < this.entries.length; i++) {
@@ -552,7 +640,7 @@ export class ProofLog {
         secondSize: this.size,
         firstRoot: unhex(cp.body.root),
         secondRoot: this.tree.root,
-        proof: this.tree.consistencyProof(cp.body.size).map((b) => b),
+        proof: this.tree.consistencyProof(cp.body.size),
       });
       if (!ok) {
         issues.push({
@@ -603,6 +691,19 @@ export class ProofLog {
         proof: this.tree.inclusionProof(selected[i].seq).map(hex),
       })),
     };
+  }
+}
+
+/**
+ * @param {string} line
+ * @param {number} lineNo
+ * @returns {import('./receipt.js').Receipt}
+ */
+function parseEntry(line, lineNo) {
+  try {
+    return JSON.parse(line);
+  } catch (err) {
+    throw new Error(`entries.jsonl line ${lineNo} is not valid JSON: ${/** @type {Error} */ (err).message}`);
   }
 }
 
@@ -738,6 +839,13 @@ function verifyBundleUnchecked(bundle, opts = {}) {
     checkpointResults.push({ cp, ok: res.ok });
     if (!res.ok) {
       issues.push(`checkpoint at size ${cp.body?.size}: ${res.issues.join('; ')}`);
+    }
+    // A witness keeps its memory by log name, and the name it signed is in
+    // the checkpoint. The bundle's own `log` is a label nobody signed: an
+    // operator with two histories could have them witnessed as two logs and
+    // hand out both bundles labelled as one.
+    if (cp?.body && cp.body.log !== bundle.log) {
+      issues.push(`checkpoint at size ${cp.body.size} is for log "${cp.body.log}", not "${bundle.log}" as this bundle is labelled`);
     }
   }
 

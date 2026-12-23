@@ -81,8 +81,21 @@ function readTrusted() {
   return Object.keys(out).length ? out : undefined;
 }
 
+/**
+ * The log's own key: `publicKey`, `kid publicKey` or `kid=publicKey`, several
+ * separated by commas. The verifier compares public keys, so the kid is only
+ * there because `vw keys` and `vw check` print the two together.
+ *
+ * @returns {Record<string, string>|undefined}
+ */
+function readLogKeys() {
+  const keys = $('log-key').value.split(',').map((s) => s.trim().split(/[=\s]+/).pop()).filter(Boolean);
+  return keys.length ? Object.fromEntries(keys.map((k, i) => [String(i), k])) : undefined;
+}
+
 function readOptions() {
   return {
+    trustedLogKeys: readLogKeys(),
     expectRoot: $('expect-root').value.trim() || undefined,
     minWitnesses: Math.max(0, Math.floor(Number($('min-witnesses').value) || 0)),
     trustedWitnesses: readTrusted(),
@@ -216,12 +229,19 @@ function render(res, bundle, opts) {
       });
     }
   }
-  if (!opts.expectRoot && res.ok) {
+  if (opts.trustedLogKeys && res.ok) {
+    notes.push({
+      title: 'Signed by the key you gave',
+      body: 'Every receipt, and the log\'s signature on every checkpoint, was made with it.',
+    });
+  }
+  if (!opts.expectRoot && !opts.trustedLogKeys && res.ok) {
     notes.push({
       title: 'Verified against the keys inside the bundle',
       body:
         'That shows the bundle has not been altered since it was signed. It does not show the keys belong to who you think, or that ' +
-        'you were shown the same history as everyone else. To pin that, paste a root you obtained from somewhere else into “Expected root”.',
+        'you were shown the same history as everyone else. To pin those, paste the key the log\'s owner published and a root you ' +
+        'obtained from somewhere else under “What you already trust”.',
     });
   }
   $('notes').replaceChildren(
@@ -387,7 +407,7 @@ $('bundle').addEventListener('input', () => {
   $('undo').disabled = $('bundle').value === original;
   later();
 });
-for (const id of ['expect-root', 'min-witnesses', 'trusted']) $(id).addEventListener('input', later);
+for (const id of ['log-key', 'expect-root', 'min-witnesses', 'trusted']) $(id).addEventListener('input', later);
 
 for (const btn of document.querySelectorAll('[data-cheat]')) {
   btn.addEventListener('click', () => cheat(btn.dataset.cheat));

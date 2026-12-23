@@ -6,6 +6,8 @@ import { leafHash, nodeHash, merkleRoot } from './merkle.js';
 import { identityFromPem } from './keys.js';
 import { buildReceipt, signReceipt, entryHash, GENESIS_PREV } from './receipt.js';
 import { buildCheckpoint, signCheckpoint } from './checkpoint.js';
+import { withLock } from './lock.js';
+import { appendLine, mendTail } from './files.js';
 
 /**
  * Append to a log without reading all of it.
@@ -35,6 +37,9 @@ const ENTRIES = 'entries.jsonl';
 const SALTS = 'salts.jsonl';
 const CHECKPOINTS = 'checkpoints.jsonl';
 const CACHE = 'append-state.json';
+
+/** How many receipts in a row must be too old before `recent` stops looking. */
+const OLDER_IN_A_ROW = 32;
 
 /**
  * @typedef {{ size: number, hash: Buffer }} Peak
@@ -107,7 +112,7 @@ export class LogAppender {
   /**
    * The receipts timestamped within the last `windowMs`, oldest first: what a
    * policy's budgets and rate limits look at. Read from the end of the file
-   * back, stopping at the first older receipt.
+   * back, stopping once a run of receipts is older.
    *
    * @param {number} windowMs
    * @returns {import('./receipt.js').Receipt[]}
@@ -117,9 +122,16 @@ export class LogAppender {
     const cutoff = Date.now() - windowMs;
     /** @type {import('./receipt.js').Receipt[]} */
     const found = [];
+    let older = 0;
     for (const line of linesBackward(path.join(this.dir, ENTRIES), this._state.bytes)) {
       const receipt = JSON.parse(line);
-      if (Date.parse(receipt.ts) < cutoff) break;
+      if (Date.parse(receipt.ts) < cutoff) {
+        // Not the first older one: a clock that stepped back writes a few
+        // among newer ones, and stopping there forgot calls that still count.
+        if (++older >= OLDER_IN_A_ROW) break;
+        continue;
+      }
+      older = 0;
       found.push(receipt);
     }
     return found.reverse();
@@ -132,13 +144,44 @@ export class LogAppender {
    * @returns {import('./receipt.js').Receipt}
    */
   append(args) {
+    return withLock(this.dir, () => {
+      this._catchUp();
+      return this._append(args);
+    });
+  }
+
+  /**
+   * Bring the state level with the file: set aside a line a dead writer left
+   * unfinished, and take in what others appended since this was opened.
+   * Holding the lock.
+   * @private
+   */
+  _catchUp() {
+    const file = path.join(this.dir, ENTRIES);
+    mendTail(file);
+    const { size } = fs.statSync(file);
+    if (size === this._state.bytes) return;
+    if (size < this._state.bytes) {
+      throw new Error(`${ENTRIES} in ${this.dir} is shorter than it was: it was truncated or rewritten`);
+    }
+    const fd = fs.openSync(file, 'r');
+    try {
+      this._state = /** @type {State} */ (consume(fd, { ...this._state, peaks: [...this._state.peaks] }, size, true) ||
+        consume(fd, emptyState(), size, false));
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /** @param {Parameters<import('./log.js').ProofLog['append']>[0]} args @private */
+  _append(args) {
     const { body, salts } = buildReceipt({ log: this.config.log, seq: this._state.size, prev: this._state.head, ...args });
     const receipt = signReceipt(this.identity, body);
-    const line = canonicalize(receipt) + '\n';
-    // Durable before the in-memory state moves, and in ProofLog's order.
-    fs.appendFileSync(path.join(this.dir, ENTRIES), line);
-    fs.appendFileSync(path.join(this.dir, SALTS), canonicalize({ seq: receipt.seq, ...salts }) + '\n', { mode: 0o600 });
-    advance(this._state, receipt, Buffer.byteLength(line));
+    // Durable, then counted, then the salts: ProofLog's order, for its reasons.
+    advance(this._state, receipt, appendLine(path.join(this.dir, ENTRIES), canonicalize(receipt)));
+    const saltsFile = path.join(this.dir, SALTS);
+    mendTail(saltsFile, { keep: false });
+    appendLine(saltsFile, canonicalize({ seq: receipt.seq, ...salts }), { mode: 0o600 });
     this._saveCache();
     return receipt;
   }
@@ -149,10 +192,15 @@ export class LogAppender {
    * @returns {import('./checkpoint.js').Checkpoint}
    */
   checkpoint() {
-    const body = buildCheckpoint({ log: this.config.log, size: this.size, root: this.root, head: this.head });
-    const cp = signCheckpoint(this.identity, body, 'log');
-    fs.appendFileSync(path.join(this.dir, CHECKPOINTS), canonicalize(cp) + '\n');
-    return cp;
+    return withLock(this.dir, () => {
+      this._catchUp();
+      const body = buildCheckpoint({ log: this.config.log, size: this.size, root: this.root, head: this.head });
+      const cp = signCheckpoint(this.identity, body, 'log');
+      const file = path.join(this.dir, CHECKPOINTS);
+      mendTail(file);
+      appendLine(file, canonicalize(cp));
+      return cp;
+    });
   }
 
   _saveCache() {
