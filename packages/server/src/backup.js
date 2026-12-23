@@ -351,6 +351,9 @@ export function reconcile(database, opts = {}) {
  * @returns {string[]} Files removed.
  */
 export function prune(dir, keep) {
+  // Deleting is the one thing here that cannot be undone, and `slice(NaN)`
+  // is every backup there is.
+  if (!Number.isInteger(keep) || keep < 1) throw new Error(`how many backups to keep must be a whole number, 1 or more; got ${keep}`);
   const resolved = path.resolve(dir);
   if (!fs.existsSync(resolved)) return [];
 
@@ -362,7 +365,7 @@ export function prune(dir, keep) {
 
   /** @type {string[]} */
   const removed = [];
-  for (const { f } of backups.slice(Math.max(keep, 1))) {
+  for (const { f } of backups.slice(keep)) {
     fs.rmSync(path.join(resolved, f), { force: true });
     fs.rmSync(path.join(resolved, f + '.json'), { force: true });
     removed.push(f);

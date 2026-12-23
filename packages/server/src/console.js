@@ -205,11 +205,11 @@ export function renderConsole(hub, ctx, route, extra = {}) {
 
   switch (route) {
     case '/':         return page(layout({ ...common, title: 'Overview',  body: overview(hub, ctx) }));
-    case '/logs/:log':return page(layout({ ...common, title: 'Log',       body: logPage(hub, ctx) }));
+    case '/logs/:log':return logPage(hub, ctx).then((body) => page(layout({ ...common, title: 'Log', body })));
     case '/approvals':return page(layout({ ...common, title: 'Approvals', body: approvals(hub, ctx) }));
     case '/policies': return page(layout({ ...common, title: 'Policies',  body: policies(hub, ctx) }));
     case '/events':   return page(layout({ ...common, title: 'Activity',  body: events(hub, ctx) }));
-    case '/settings': return page(layout({ ...common, title: 'Settings',  body: settings(hub, ctx) }));
+    case '/settings': return page(layout({ ...common, title: 'Settings',  body: settings(hub, ctx, extra) }));
     case '/settings/integrations':
       return page(layout({ ...common, title: 'Integrations', body: integrations(hub, ctx, extra) }));
     default:          return page(layout({ ...common, title: 'Not found', body: '<h1>Not found</h1>' }), 404);
@@ -335,7 +335,37 @@ function credentialPage(hub, ctx, route) {
     mismatch: 'Those passwords did not match.',
     weak_password: 'Use at least 12 characters.',
     invalid_token: 'That link is no longer valid.',
+    invalid_credentials: 'That is not the password of this account.',
+    too_many_attempts: 'Too many wrong passwords for this account. Wait a few minutes, or reset it.',
+    password_needed: 'This account has no password yet. Set one with the link below, then open this invitation again.',
   };
+
+  // Someone who already has an account here proves it is theirs. The link
+  // itself was handed to the admin who asked for it, so it proves nothing.
+  if (hub.tokens.mode(row) === 'join') {
+    return page(
+      layout({
+        title,
+        path: '/login',
+        principal: null,
+        body: `<div class="login">
+          <p style="font-family:var(--mono);font-weight:700;margin:0 0 20px">vouch<span style="color:var(--verify)">well</span></p>
+          <h1>${esc(title)}</h1>
+          <p class="sub">${esc(row.email)} · joining ${esc(hub.store.org(row.org_id)?.name ?? 'an organization')} as ${esc(row.role)}</p>
+          ${error ? `<div class="banner bad" role="alert">${esc(messages[error] ?? 'That did not work.')}</div>` : ''}
+          <form method="post" action="${esc(route)}">
+            <input type="hidden" name="token" value="${esc(token)}">
+            <div class="field"><label for="password">Your password</label>
+              <input id="password" name="password" type="password" autocomplete="current-password" required></div>
+            <button class="go" type="submit" style="width:100%;padding:10px">Join</button>
+          </form>
+          <p class="dim" style="font-size:12px;margin-top:14px">
+            This address already has an account here. Enter the password you sign in with; it stays the same.</p>
+          <p style="font-size:13px"><a href="/forgot">Forgotten your password?</a></p>
+        </div>`,
+      }),
+    );
+  }
 
   return page(
     layout({
@@ -445,13 +475,13 @@ function overview(hub, ctx) {
  * @param {import('./app.js').Hub} hub
  * @param {import('./http.js').Ctx} ctx
  */
-function logPage(hub, ctx) {
+async function logPage(hub, ctx) {
   const ref = ctx.params.log;
   const log =
     hub.store.logBySlug(ctx.principal.orgId, ref) ?? hub.store.log(ctx.principal.orgId, ref);
   if (!log) throw new StoreError(404, 'no_such_log', `no log "${ref}" in this organization`);
 
-  const audit = hub.store.audit(ctx.principal.orgId, log.id);
+  const audit = await hub._recentAudit(ctx.principal.orgId, log);
   const found = hub.store.unfinished(ctx.principal.orgId, log.id);
   const never = [...found.unfinished, ...found.abandoned].sort((a, b) => a.seq - b.seq);
   const checkpoints = hub.store.checkpoints(ctx.principal.orgId, log.id, 6);
@@ -469,7 +499,7 @@ function logPage(hub, ctx) {
 
   <div class="banner ${audit.ok ? '' : 'bad'}">
     ${audit.ok
-      ? `<b style="color:var(--verify)">✓ Verified.</b> Every stored receipt's signature, chain link and
+      ? `<b style="color:var(--verify)">✓ Verified</b> <span class="dim">${esc(ago(new Date(audit.at).toISOString()))}</span>. Every stored receipt's signature, chain link and
          inclusion proof checks out${
            checkpoints.length === 0
              ? ', but nothing has been checkpointed yet, so there is no published root this could be measured against.'
@@ -593,7 +623,7 @@ function approvals(hub, ctx) {
           <dl class="kv" style="margin:10px 0 0">
             <dt>reason</dt><dd>${esc(a.reason)}</dd>
             <dt>for</dt><dd>${esc(a.principal)} <span class="dim">via ${esc(a.agent)}</span></dd>
-            <dt>rules</dt><dd class="mono">${esc(JSON.parse(a.rules).join(', ') || '—')}</dd>
+            <dt>rules</dt><dd class="mono">${esc([JSON.parse(a.rules)].flat().join(', ') || '—')}</dd>
             ${a.decided_by ? `<dt>decided by</dt><dd>${esc(a.decided_by)}${a.note ? ` — ${esc(a.note)}` : ''}</dd>` : ''}
           </dl>
           <pre class="args">${esc(JSON.stringify(JSON.parse(a.params), null, 2))}</pre>
@@ -676,8 +706,9 @@ function events(hub, ctx) {
 /**
  * @param {import('./app.js').Hub} hub
  * @param {import('./http.js').Ctx} ctx
+ * @param {Extra} [extra]
  */
-function settings(hub, ctx) {
+function settings(hub, ctx, extra = {}) {
   const isAdmin = ctx.principal.scopes.includes('admin');
   const org = hub.store.org(ctx.principal.orgId);
 
@@ -702,10 +733,17 @@ function settings(hub, ctx) {
 
   const keys = hub.auth.keys(ctx.principal.orgId);
   const members = hub.auth.members(ctx.principal.orgId);
+  const invited = hub.tokens.openInvites(ctx.principal.orgId);
+  const isOwner = ctx.principal.role === 'owner';
+  const flash = extra.flash ?? doneFlash(ctx);
 
   return `<h1>Settings</h1>
   <p class="sub">${esc(org?.name ?? '')} · <span class="mono">${esc(org?.id ?? '')}</span></p>
   ${tabs}
+  ${flash ? `<div class="banner${flash.kind === 'bad' ? ' bad' : ''}" role="status">${esc(flash.text)}</div>` : ''}
+  ${extra.invite ? `<div class="banner warn" role="status"><b>Invitation for ${esc(extra.invite.email)}, shown once.</b>
+    Send them this link over a channel you trust. It works once, until ${esc(extra.invite.expiresAt.slice(0, 16).replace('T', ' '))} UTC.
+    <span class="secret">${esc(extra.invite.link)}</span></div>` : ''}
 
   <h2>API keys</h2>
   <div class="panel scroll"><table>
@@ -727,7 +765,7 @@ function settings(hub, ctx) {
 
   <h2>Members</h2>
   <div class="panel scroll"><table>
-    <thead><tr><th>Email</th><th>Role</th><th>Added</th><th>Last seen</th><th>State</th></tr></thead>
+    <thead><tr><th>Email</th><th>Role</th><th>Added</th><th>Last seen</th><th>State</th><th></th></tr></thead>
     <tbody>${members.map((m) => {
       const pending = !hub.db
         .prepare('SELECT password_hash FROM users WHERE id = ?')
@@ -740,13 +778,31 @@ function settings(hub, ctx) {
         <td>${pending
           ? '<span class="pill pending">invited</span>'
           : '<span class="pill allow">active</span>'}</td>
+        <td>${m.role === 'owner' && !isOwner
+          ? ''
+          : `<form class="inline" method="post" action="/settings/members/${encodeURIComponent(m.id)}/remove">
+               <button class="no" aria-label="Remove ${esc(m.email)}">Remove</button></form>`}</td>
       </tr>`;
-    }).join('')}
+    }).join('')}${invited.map((i) => `<tr>
+        <td><b>${esc(i.email)}</b></td>
+        <td class="mono">${esc(i.role)}</td>
+        <td class="dim">—</td><td class="dim">—</td>
+        <td><span class="pill pending">invited</span></td><td></td>
+      </tr>`).join('')}
     </tbody></table></div>
+  <div class="panel" style="margin-top:12px">
+    <form method="post" action="/settings/members/invite" class="formgrid">
+      <div class="field"><label for="m-email">Email</label>
+        <input id="m-email" name="email" type="email" required placeholder="sam@example.com" autocomplete="off"></div>
+      <div class="field"><label for="m-role">Role</label>
+        <select id="m-role" name="role">${['auditor', 'operator', 'admin', ...(isOwner ? ['owner'] : [])]
+          .map((r) => `<option value="${r}">${r}</option>`).join('')}</select></div>
+      <div class="field"><button class="go" type="submit">Invite</button></div>
+    </form></div>
   <p class="dim" style="font-size:12px;margin-top:10px">
     An <span class="mono">auditor</span> can read everything and change nothing — that is the role to
-    hand an outside firm. Invite one with <span class="mono">POST /v1/invites</span>; the link is
-    returned once and never stored.</p>
+    hand an outside firm. An invitation link is shown once and never stored. Removing someone ends
+    their access at once; API keys they made belong to the organisation, and keep working until revoked.</p>
 
   ${retentionPanel(hub, ctx)}
 
@@ -757,6 +813,7 @@ function settings(hub, ctx) {
  * @typedef {object} Extra
  * @property {{ kind: 'ok' | 'bad', text: string } | undefined} [flash]
  * @property {{ name: string, secret: string } | undefined} [secret]  A webhook secret, shown this once.
+ * @property {{ email: string, link: string, expiresAt: string } | undefined} [invite]  An invitation link, shown this once.
  * @property {{ name: string, ok: boolean, error?: string }[] | undefined} [results]  Test deliveries.
  */
 
@@ -769,7 +826,15 @@ const DONE = {
   'stream-removed': 'Destination removed.',
   'streams-flushed': 'Sent everything pending.',
   'slack-tested': 'Sent a test message to Slack.',
+  'member-removed': 'Member removed. Their access ended at once.',
+  'role-set': 'They are already a member. Their role is set, and they sign in as they do now.',
 };
+
+/** What the action that redirected here did, if one did. @param {import('./http.js').Ctx} ctx */
+function doneFlash(ctx) {
+  const code = ctx.query.get('done') ?? '';
+  return Object.hasOwn(DONE, code) ? { kind: 'ok', text: DONE[/** @type {keyof typeof DONE} */ (code)] } : undefined;
+}
 
 /** @param {'/settings' | '/settings/integrations'} here */
 function settingsTabs(here) {
@@ -791,9 +856,7 @@ function integrations(hub, ctx, extra) {
   if (!ctx.principal.scopes.includes('admin')) {
     return `<h1>Integrations</h1><p class="sub">Only admins can see and change integrations.</p>`;
   }
-  const code = ctx.query.get('done') ?? '';
-  const done = Object.hasOwn(DONE, code) ? DONE[/** @type {keyof typeof DONE} */ (code)] : undefined;
-  const flash = extra.flash ?? (done ? { kind: 'ok', text: done } : undefined);
+  const flash = extra.flash ?? doneFlash(ctx);
   return `<h1>Settings</h1>
   <p class="sub">Where this organisation's evidence and events go.</p>
   ${settingsTabs('/settings/integrations')}

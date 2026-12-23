@@ -315,3 +315,30 @@ test('witness-rebind refuses what it cannot or should not do', () => {
     assert.match(res.out, pattern);
   }
 });
+
+test('a size that only looks like a number cannot slip past the split-view check', async () => {
+  // "5" is not less than, equal to or greater than 5 under strict comparison.
+  // Signed by the log's own key, such a checkpoint used to pass every size
+  // rule and move the witness to a second root, which it then signed at 5.
+  const k = generateIdentity().identity;
+  const honest = '11'.repeat(32);
+  const other = '22'.repeat(32);
+  assert.equal((await cosign({ checkpoint: signed(k, 'typed', 5, honest), logPublicKey: k.publicKey })).status, 200);
+
+  for (const size of ['5', 5.5, -1, null, [5], 2 ** 60]) {
+    const res = await cosign({ checkpoint: signed(k, 'typed', size, other), logPublicKey: k.publicKey });
+    assert.equal(res.status, 400, `size ${JSON.stringify(size)}`);
+    assert.equal(res.json.error.code, 'bad_checkpoint');
+  }
+  assert.deepEqual([positionOf('typed').size, positionOf('typed').root], [5, honest], 'its position never moved');
+  assert.equal((await cosign({ checkpoint: signed(k, 'typed', 5, other) })).json.error.code, 'split_view');
+});
+
+test('a checkpoint whose other fields are not what they should be is refused', async () => {
+  const k = generateIdentity().identity;
+  const good = { v: 1, log: 'fields', size: 1, root: '11'.repeat(32), head: 'ab'.repeat(32), ts: new Date().toISOString() };
+  for (const bad of [{ root: '11' }, { root: 'ZZ'.repeat(32) }, { head: 7 }, { ts: null }, { log: { a: 1 } }, { log: '' }]) {
+    const res = await cosign({ checkpoint: signCheckpoint(k, { ...good, ...bad }), logPublicKey: k.publicKey });
+    assert.equal(res.json.error.code, 'bad_checkpoint', JSON.stringify(bad));
+  }
+});

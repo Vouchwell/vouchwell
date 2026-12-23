@@ -51,6 +51,7 @@ export {
   CHECKPOINT_VERSION,
   buildCheckpoint,
   checkpointDigest,
+  checkpointBodyProblem,
   signCheckpoint,
   signCheckpointWith,
   cosign,

@@ -6,6 +6,7 @@ import {
   Policy,
   canonicalize,
   checkpointDigest,
+  checkpointBodyProblem,
   verify as verifyBytes,
   identityFromPublicKey,
   unhex,
@@ -153,6 +154,9 @@ export class Hub {
       account: new RateLimiter(this.config.accountLoginRate),
     };
 
+    /** @type {Map<string, { head: string, started: number, result: Promise<any> }>} */
+    this._audits = new Map();
+
     /** Identity providers' endpoints and keys, by issuer. See `_oidcProvider`. */
     this._oidcCache = new Map();
 
@@ -160,8 +164,8 @@ export class Hub {
     this.approvalBus = new EventEmitter();
     this.approvalBus.setMaxListeners(0);
 
-    /** @type {number} */
-    this._sinceCheckpoint = 0;
+    /** Logs with a checkpoint being signed, so a burst asks for one, not many. @type {Set<string>} */
+    this._checkpointing = new Set();
     this.startedAt = now();
 
     /**
@@ -312,6 +316,188 @@ export class Hub {
   }
 
   /**
+   * Throw if taking the owner role from this person would leave the
+   * organisation with no owner: nobody could then make one, or set up SSO.
+   *
+   * @param {string} orgId
+   * @param {string | undefined} userId
+   */
+  _assertNotLastOwner(orgId, userId) {
+    if (!userId || this.auth.membership(orgId, userId)?.role !== 'owner') return;
+    if (this.auth.ownerCount(orgId) <= 1) {
+      throw new StoreError(409, 'last_owner', 'this is the only owner; make someone else an owner first');
+    }
+  }
+
+  /**
+   * Take a person out of the caller's organisation: the API and the console
+   * both come through here.
+   *
+   * @param {import('./http.js').Ctx} ctx
+   * @param {string} userId
+   * @param {string} via
+   */
+  _removeMember(ctx, userId, via) {
+    const orgId = ctx.principal.orgId;
+    const current = this.auth.membership(orgId, userId);
+    if (!current) throw new StoreError(404, 'no_such_member', 'no such member in this organization');
+    if (current.role === 'owner' && ctx.principal.role !== 'owner') {
+      throw new StoreError(403, 'owner_only', 'only an owner can remove an owner');
+    }
+    this._assertNotLastOwner(orgId, userId);
+    const { email } = this.db.prepare('SELECT email FROM users WHERE id = ?').get(userId);
+    transact(this.db, () => {
+      this.auth.removeMember(orgId, userId);
+      // An invitation still open would let them straight back in.
+      this.tokens.cancelInvites(orgId, userId);
+      this.store.recordEvent({
+        orgId,
+        actor: ctx.principal.label,
+        actorKind: ctx.principal.kind,
+        action: 'member.remove',
+        subject: email,
+        meta: { role: current.role, via },
+      });
+    });
+    // Keys belong to the organisation, not to whoever made them, so they
+    // outlive the person. Whoever is removing them should know which.
+    const keys = this.auth.keys(orgId)
+      .filter((k) => k.created_by === email && !k.revoked_at)
+      .map((k) => ({ id: k.id, name: k.name }));
+    return { id: userId, email, removed: true, keysTheyMade: keys };
+  }
+
+  /**
+   * Invite someone: the API and the console both come through here.
+   *
+   * Three cases. A new address gets an account and a membership at once, both
+   * useless until the link sets a password. Someone already in this
+   * organisation has their role changed, and gets a link only if they never
+   * finished signing up. Anyone else on the hub gets a link and nothing more:
+   * it asks for the password they already have, and joins them when they
+   * give it. That last case must never hand out a way to *set* a password,
+   * because the link goes to whoever asked for it (see `Tokens.claimed`).
+   *
+   * @param {import('./http.js').Ctx} ctx
+   * @param {string} email
+   * @param {string} role
+   */
+  _invite(ctx, email, role) {
+    if (!email || !role) throw new StoreError(400, 'missing_fields', 'email and role are required');
+    if (!ROLES.includes(role)) {
+      throw new StoreError(400, 'bad_role', `role must be one of ${ROLES.join(', ')}`);
+    }
+    const orgId = ctx.principal.orgId;
+    const existing = this.auth.userByEmail(email);
+    this._assertMayGrant(ctx.principal, role, existing?.id);
+    if (role !== 'owner') this._assertNotLastOwner(orgId, existing?.id);
+
+    const user = existing ?? this.auth.createUser({ email });
+    const isMember = Boolean(existing && this.auth.membership(orgId, user.id));
+    const claimed = Boolean(existing && this.tokens.claimed(user.id, orgId));
+
+    // The membership of a new or pending person is created now, not on
+    // redemption, so an admin can see who has been invited and to what. It
+    // grants nothing on its own: the account has no password.
+    if (isMember || !claimed) this.auth.addMember(orgId, user.id, role);
+
+    if (isMember && claimed) {
+      this.store.recordEvent({
+        orgId, actor: ctx.principal.label, actorKind: ctx.principal.kind,
+        action: 'member.role', subject: user.email, meta: { role },
+      });
+      return {
+        email: user.email, role, link: null, expiresAt: null,
+        note: 'already a member: their role is set, and they sign in as they do now. If they have lost their password, they reset it from the sign-in page',
+      };
+    }
+
+    const issued = this.tokens.issue({
+      kind: 'invite', userId: user.id, orgId, role, createdBy: ctx.principal.label,
+    });
+    this.store.recordEvent({
+      orgId,
+      actor: ctx.principal.label,
+      actorKind: ctx.principal.kind,
+      action: 'member.invite',
+      subject: user.email,
+      meta: { role, expiresAt: issued.expiresAt },
+    });
+    const link = `${this._publicUrl(ctx)}/accept?token=${encodeURIComponent(issued.token)}`;
+    this._deliver({ kind: 'invite', email: user.email, link, expiresAt: issued.expiresAt });
+    return {
+      email: user.email,
+      role,
+      expiresAt: issued.expiresAt,
+      link,
+      note: 'this link is shown once and grants account access — send it over a channel you trust. ' +
+        'Someone who already has an account on this hub is asked for its password, and joins when they give it',
+    };
+  }
+
+  /**
+   * Redeem an invitation or reset, for the API and the console. When the
+   * password given is one being checked rather than set, failures count
+   * against the account's sign-in limit like any other wrong password.
+   *
+   * @param {import('./http.js').Ctx} ctx
+   * @param {string} token
+   * @param {string} password
+   * @param {string} [via]
+   */
+  _redeem(ctx, token, password, via) {
+    const row = this.tokens.peek(token);
+    const joining = row && this.tokens.mode(row) === 'join';
+    const key = row ? `login:${row.email}` : '';
+    if (joining) {
+      const gate = this.limiters.account.peek(key);
+      if (!gate.ok) {
+        ctx.res.setHeader('retry-after', String(gate.retryAfter));
+        throw new StoreError(429, 'too_many_attempts', 'too many failed sign-ins for this account; try again later');
+      }
+    }
+    let result;
+    try {
+      result = this.tokens.redeem({ token, password });
+    } catch (err) {
+      if (joining && err instanceof StoreError && err.code === 'invalid_credentials') this.limiters.account.take(key);
+      throw err;
+    }
+    const { user, orgId, mode } = result;
+    // A new password concerns every organisation the person is in; joining
+    // one concerns that one.
+    const orgs = mode === 'join' ? [{ id: orgId }] : this.auth.orgsFor(user.id);
+    for (const org of orgs) {
+      this.store.recordEvent({
+        orgId: org.id,
+        actor: user.email,
+        actorKind: 'user',
+        action: mode === 'join' ? 'member.join' : 'password.set',
+        subject: user.email,
+        ...(via ? { meta: { via } } : {}),
+      });
+    }
+    const session = this.auth.createSession(user.id);
+    return {
+      user,
+      cookies: [
+        cookie('pw_session', session.token, { maxAge: 14 * 86400 }),
+        ...(orgId ? [cookie('pw_org', orgId, { maxAge: 14 * 86400 })] : []),
+      ],
+    };
+  }
+
+  /**
+   * The one log this caller's key is pinned to, or null for a caller that
+   * may see the whole organisation.
+   *
+   * @param {import('./auth.js').Principal} principal
+   */
+  _pinnedTo(principal) {
+    return principal.logId ?? null;
+  }
+
+  /**
    * Resolve a `:log` path segment, which may be an id or a slug, within the
    * caller's org and no other.
    *
@@ -438,6 +624,22 @@ export class Hub {
       if (!slug || !kid || !publicKey) {
         throw new StoreError(400, 'missing_fields', 'slug, kid and publicKey are required');
       }
+      // The kid is derived from the key, so a pair that does not match is a
+      // mistake, or an attempt to have one key's log answer to another's name.
+      let identity;
+      try {
+        identity = identityFromPublicKey(String(publicKey));
+      } catch {
+        throw new StoreError(400, 'bad_log_key', 'publicKey must be a raw 32-byte Ed25519 public key, canonical base64url');
+      }
+      if (identity.kid !== String(kid)) {
+        throw new StoreError(400, 'bad_log_key', `kid ${String(kid)} is not the id of that publicKey (${identity.kid})`);
+      }
+      const pinned = this._pinnedTo(ctx.principal);
+      if (pinned && this.store.logBySlug(ctx.principal.orgId, String(slug))?.id !== pinned) {
+        throw new StoreError(403, 'wrong_log', 'this credential is pinned to a different log');
+      }
+      const known = this.store.logBySlug(ctx.principal.orgId, String(slug));
       const log = this.store.createLog({
         orgId: ctx.principal.orgId,
         slug: String(slug),
@@ -446,20 +648,25 @@ export class Hub {
         publicKey: String(publicKey),
         name: name ? String(name) : undefined,
       });
-      this.store.recordEvent({
-        orgId: ctx.principal.orgId,
-        actor: ctx.principal.label,
-        actorKind: ctx.principal.kind,
-        action: 'log.register',
-        subject: log.slug,
-        meta: { kid: log.kid },
-      });
+      // Every `vw proxy` registers on every start. Only the first is news.
+      if (!known) {
+        this.store.recordEvent({
+          orgId: ctx.principal.orgId,
+          actor: ctx.principal.label,
+          actorKind: ctx.principal.kind,
+          action: 'log.register',
+          subject: log.slug,
+          meta: { kid: log.kid },
+        });
+      }
       return publicLog(log);
     });
 
     r.get('/v1/logs', (ctx) => {
       requireScope(ctx.principal, 'logs:read');
-      return { logs: this.store.logs(ctx.principal.orgId).map(publicLog) };
+      // A key pinned to one log is not told what else the organisation has.
+      const pinned = this._pinnedTo(ctx.principal);
+      return { logs: this.store.logs(ctx.principal.orgId).filter((l) => !pinned || l.id === pinned).map(publicLog) };
     });
 
     r.get('/v1/logs/:log', (ctx) => {
@@ -503,19 +710,12 @@ export class Hub {
 
       if (!result.duplicate) {
         this.streams.poke(ctx.principal.orgId);
-        this._sinceCheckpoint += result.accepted;
-        if (this.config.checkpointEvery > 0 && this._sinceCheckpoint >= this.config.checkpointEvery) {
-          this._sinceCheckpoint = 0;
-          // A checkpoint is an optimisation of detection, not a precondition
-          // for storing receipts — and with an external signer it is a network
-          // call. Never make an ingest wait for one, and never fail one over it.
-          this.store.checkpoint(ctx.principal.orgId, log.id, this.hubSigner)
-            .then((cp) => this._witnessOutside(ctx.principal.orgId, log.id, cp))
-            .catch((err) => {
-              console.error(
-                JSON.stringify({ level: 'warn', event: 'checkpoint.failed', log: log.slug, message: err.message }),
-              );
-            });
+        // Counted per log. One count for the whole hub checkpointed whichever
+        // log happened to cross the line, so a quiet log beside a busy one
+        // could go without a checkpoint for good.
+        const every = this.config.checkpointEvery;
+        if (every > 0 && result.size - this.store.checkpointedSize(log.id) >= every) {
+          this._checkpointSoon(ctx.principal.orgId, log);
         }
       }
       return result;
@@ -615,7 +815,7 @@ export class Hub {
     r.get('/v1/logs/:log/audit', (ctx) => {
       requireScope(ctx.principal, 'receipts:read');
       const log = this._log(ctx.principal, ctx.params.log);
-      return this.store.audit(ctx.principal.orgId, log.id);
+      return this.store.auditAsync(ctx.principal.orgId, log.id);
     });
 
     r.get('/v1/logs/:log/unfinished', (ctx) => {
@@ -685,6 +885,12 @@ export class Hub {
       if (!checkpoint?.body) {
         throw new StoreError(400, 'missing_checkpoint', 'body must be { checkpoint: {...} }');
       }
+      // Before anything compares its fields. A size of "5" is neither less
+      // than, equal to, nor greater than 5 under strict comparison, so it
+      // walked past the split-view, shrinking and growth checks below, and
+      // moved this witness's position to a root of the sender's choosing.
+      const malformed = checkpointBodyProblem(checkpoint.body);
+      if (malformed) throw new StoreError(400, 'bad_checkpoint', `the checkpoint's ${malformed}`);
 
       /** @type {{ kid: string, publicKey: string }|null} */
       let offered = null;
@@ -1020,6 +1226,9 @@ export class Hub {
 
       const id = newId('approval');
       const expiresAt = new Date(Date.now() + this.config.approvalTtlSeconds * 1000).toISOString();
+      // The inbox lists these, so a list it must be, whatever was sent.
+      const rules = Array.isArray(b.rules) ? b.rules.map(String) : [];
+      const params = fitForInbox(b.params ?? {});
 
       this.db
         .prepare(
@@ -1029,8 +1238,8 @@ export class Hub {
         )
         .run(
           id, ctx.principal.orgId, log.id, String(b.target),
-          canonicalize(b.params ?? {}), String(b.reason ?? ''),
-          canonicalize(b.rules ?? []), String(b.principal ?? ''), String(b.agent ?? ''),
+          canonicalize(params), String(b.reason ?? ''),
+          canonicalize(rules), String(b.principal ?? ''), String(b.agent ?? ''),
           String(b.session ?? ''), now(), expiresAt,
         );
 
@@ -1038,9 +1247,9 @@ export class Hub {
         id,
         target: String(b.target),
         log: log.slug,
-        params: b.params ?? {},
+        params,
         reason: String(b.reason ?? ''),
-        rules: Array.isArray(b.rules) ? b.rules.map(String) : [],
+        rules,
         principal: String(b.principal ?? ''),
         agent: String(b.agent ?? ''),
         expiresAt,
@@ -1051,13 +1260,15 @@ export class Hub {
     r.get('/v1/approvals', (ctx) => {
       requireScope(ctx.principal, 'approvals:read');
       const status = ctx.query.get('status') ?? 'pending';
+      const pinned = this._pinnedTo(ctx.principal);
       return {
         approvals: this.db
           .prepare(
             `SELECT a.*, l.slug AS log_slug FROM approvals a JOIN logs l ON l.id = a.log_id
-             WHERE a.org_id = ? AND a.status = ? ORDER BY a.requested_at DESC LIMIT 200`,
+             WHERE a.org_id = ? AND a.status = ? AND (? IS NULL OR a.log_id = ?)
+             ORDER BY a.requested_at DESC LIMIT 200`,
           )
-          .all(ctx.principal.orgId, status)
+          .all(ctx.principal.orgId, status, pinned, pinned)
           .map(publicApproval),
       };
     });
@@ -1068,7 +1279,11 @@ export class Hub {
      * latency at human speed rather than poll-interval speed.
      */
     r.get('/v1/approvals/:id', async (ctx) => {
-      requireScope(ctx.principal, 'approvals:read');
+      // Whoever may raise an escalation may ask how it went. An agent's key
+      // holds receipts:write and not approvals:read, which lists everyone's:
+      // asking for the latter here refused the agent its own answer, and
+      // every escalation from a key `bootstrap` made was denied at once.
+      if (!ctx.principal?.scopes.includes('receipts:write')) requireScope(ctx.principal, 'approvals:read');
       const read = () =>
         this.db
           .prepare('SELECT * FROM approvals WHERE org_id = ? AND id = ?')
@@ -1076,6 +1291,7 @@ export class Hub {
 
       let row = read();
       if (!row) throw new StoreError(404, 'no_such_approval', 'no such approval request');
+      requireLog(ctx.principal, row.log_id);
 
       const wait = Math.min(Number(ctx.query.get('wait') ?? 0), 55);
       if (row.status === 'pending' && wait > 0) {
@@ -1089,6 +1305,10 @@ export class Hub {
 
     r.post('/v1/approvals/:id/decide', (ctx) => {
       requireScope(ctx.principal, 'approvals:write');
+      if (ctx.principal.logId) {
+        const row = this.db.prepare('SELECT log_id FROM approvals WHERE org_id = ? AND id = ?').get(ctx.principal.orgId, ctx.params.id);
+        if (row) requireLog(ctx.principal, row.log_id);
+      }
       const res = this._decideApproval(ctx.principal.orgId, ctx.params.id, {
         approved: ctx.body?.approved === true,
         by: ctx.principal.label,
@@ -1413,51 +1633,7 @@ export class Hub {
      */
     r.post('/v1/invites', (ctx) => {
       requireScope(ctx.principal, 'admin');
-      const { email, role } = ctx.body ?? {};
-      if (!email || !role) {
-        throw new StoreError(400, 'missing_fields', 'email and role are required');
-      }
-      if (!ROLES.includes(String(role))) {
-        throw new StoreError(400, 'bad_role', `role must be one of ${ROLES.join(', ')}`);
-      }
-      const existing = this.auth.userByEmail(String(email));
-      this._assertMayGrant(ctx.principal, String(role), existing?.id);
-
-      const user = existing ?? this.auth.createUser({ email: String(email) });
-
-      // The membership is created now, not on redemption, so an admin can see
-      // who has been invited and to what. It grants nothing on its own: the
-      // account has no password, so it cannot be signed in to, and the
-      // invitation link is the only way to set one.
-      this.auth.addMember(ctx.principal.orgId, user.id, String(role));
-
-      const issued = this.tokens.issue({
-        kind: 'invite',
-        userId: user.id,
-        orgId: ctx.principal.orgId,
-        role: String(role),
-        createdBy: ctx.principal.label,
-      });
-
-      this.store.recordEvent({
-        orgId: ctx.principal.orgId,
-        actor: ctx.principal.label,
-        actorKind: ctx.principal.kind,
-        action: 'member.invite',
-        subject: user.email,
-        meta: { role, expiresAt: issued.expiresAt },
-      });
-
-      const link = `${this._publicUrl(ctx)}/accept?token=${encodeURIComponent(issued.token)}`;
-      this._deliver({ kind: 'invite', email: user.email, link, expiresAt: issued.expiresAt });
-
-      return {
-        email: user.email,
-        role,
-        expiresAt: issued.expiresAt,
-        link,
-        note: 'this link is shown once and grants account access — send it over a channel you trust',
-      };
+      return this._invite(ctx, String(ctx.body?.email ?? '').trim(), String(ctx.body?.role ?? ''));
     });
 
     /**
@@ -1489,37 +1665,32 @@ export class Hub {
       return { ok: true, note: 'if that address has an account, a reset link has been issued' };
     });
 
-    /** Consume an invite or reset token and set a password. */
+    /**
+     * Consume an invite or reset token. Sets a password; or, for an
+     * invitation to someone who already has an account, checks theirs.
+     */
     r.post('/v1/auth/redeem', (ctx) => {
       const { token, password } = ctx.body ?? {};
       if (!token) throw new StoreError(400, 'missing_token', 'token is required');
 
-      const { user, orgId } = this.tokens.redeem({
-        token: String(token),
-        password: String(password ?? ''),
-      });
-
-      for (const org of this.auth.orgsFor(user.id)) {
-        this.store.recordEvent({
-          orgId: org.id,
-          actor: user.email,
-          actorKind: 'user',
-          action: 'password.set',
-          subject: user.email,
-        });
-      }
-
-      const session = this.auth.createSession(user.id);
-      ctx.res.setHeader('set-cookie', [
-        cookie('pw_session', session.token, { maxAge: 14 * 86400 }),
-        ...(orgId ? [cookie('pw_org', orgId, { maxAge: 14 * 86400 })] : []),
-      ]);
+      const { user, cookies } = this._redeem(ctx, String(token), String(password ?? ''));
+      ctx.res.setHeader('set-cookie', cookies);
       return { ok: true, email: user.email };
     });
 
     r.get('/v1/members', (ctx) => {
       requireScope(ctx.principal, 'admin');
-      return { members: this.auth.members(ctx.principal.orgId), roles: ROLES };
+      return {
+        members: this.auth.members(ctx.principal.orgId),
+        // People with accounts elsewhere on the hub, who join when they accept.
+        invited: this.tokens.openInvites(ctx.principal.orgId),
+        roles: ROLES,
+      };
+    });
+
+    r.delete('/v1/members/:id', (ctx) => {
+      requireScope(ctx.principal, 'admin');
+      return this._removeMember(ctx, ctx.params.id, 'api');
     });
 
     r.post('/v1/members', (ctx) => {
@@ -1539,6 +1710,13 @@ export class Hub {
       }
       const existing = this.auth.userByEmail(String(email));
       this._assertMayGrant(ctx.principal, String(role), existing?.id);
+      if (role !== 'owner') this._assertNotLastOwner(ctx.principal.orgId, existing?.id);
+      // An account made through another organisation proves nothing about who
+      // holds it: that organisation's admin was handed the link that set its
+      // password. An invitation reaches the person themselves.
+      if (existing && !this.auth.membership(ctx.principal.orgId, existing.id) && this.tokens.claimed(existing.id, ctx.principal.orgId)) {
+        throw new StoreError(409, 'use_invite', 'this address already has an account on this hub; invite them (POST /v1/invites) and they join by accepting');
+      }
       const user = existing ?? this.auth.createUser({ email: String(email) });
       this.auth.addMember(ctx.principal.orgId, user.id, String(role));
       this.store.recordEvent({
@@ -1738,25 +1916,15 @@ export class Hub {
         const password = String(ctx.body?.password ?? '');
         const confirm = String(ctx.body?.confirm ?? '');
 
-        if (password !== confirm) {
+        // Joining with an existing account checks a password; there is
+        // nothing to type twice.
+        const row = this.tokens.peek(token);
+        if (!(row && this.tokens.mode(row) === 'join') && password !== confirm) {
           return { __redirect: `${route}?token=${encodeURIComponent(token)}&e=mismatch` };
         }
         try {
-          const { user, orgId } = this.tokens.redeem({ token, password });
-          for (const org of this.auth.orgsFor(user.id)) {
-            this.store.recordEvent({
-              orgId: org.id, actor: user.email, actorKind: 'user',
-              action: 'password.set', subject: user.email, meta: { via: 'console' },
-            });
-          }
-          const session = this.auth.createSession(user.id);
-          return {
-            __redirect: '/',
-            cookies: [
-              cookie('pw_session', session.token, { maxAge: 14 * 86400 }),
-              ...(orgId ? [cookie('pw_org', orgId, { maxAge: 14 * 86400 })] : []),
-            ],
-          };
+          const { cookies } = this._redeem(ctx, token, password, 'console');
+          return { __redirect: '/', cookies };
         } catch (err) {
           const code = err instanceof StoreError ? err.code : 'invalid_token';
           return { __redirect: `${route}?token=${encodeURIComponent(token)}&e=${code}` };
@@ -1824,6 +1992,35 @@ export class Hub {
         meta: { via: 'console' },
       });
       return { __redirect: '/settings' };
+    });
+
+    // ── console: members ────────────────────────────────────────────────
+    /** @param {string} path @param {(ctx: import('./http.js').Ctx) => string | import('./console.js').Extra} fn */
+    const memberAction = (path, fn) => r.post(path, (ctx) => {
+      requireScope(ctx.principal, 'admin');
+      try {
+        const out = fn(ctx);
+        if (typeof out === 'string') return { __redirect: `/settings?done=${encodeURIComponent(out)}` };
+        return renderConsole(this, ctx, '/settings', out);
+      } catch (err) {
+        if (!(err instanceof StoreError)) throw err;
+        const page = renderConsole(this, ctx, '/settings', { flash: { kind: 'bad', text: err.message } });
+        return { ...page, status: err.status };
+      }
+    });
+    memberAction('/settings/members/invite', (ctx) => {
+      const res = this._invite(ctx, String(ctx.body?.email ?? '').trim(), String(ctx.body?.role ?? ''));
+      return res.link ? { invite: { email: res.email, link: res.link, expiresAt: res.expiresAt } } : 'role-set';
+    });
+    memberAction('/settings/members/:id/remove', (ctx) => {
+      const res = this._removeMember(ctx, ctx.params.id, 'console');
+      if (res.keysTheyMade.length === 0) return 'member-removed';
+      return {
+        flash: {
+          kind: 'ok',
+          text: `${res.email} removed. API keys they made still work: ${res.keysTheyMade.map((k) => k.name).join(', ')}. Revoke any that should not.`,
+        },
+      };
     });
 
     // ── console: integrations ───────────────────────────────────────────
@@ -1935,6 +2132,71 @@ export class Hub {
       if (!res.ok) throw new StoreError(502, 'slack_error', `Slack answered: ${res.error}`);
       return 'slack-tested';
     });
+  }
+
+  /**
+   * Checkpoint a log in the background, and send it to be witnessed.
+   *
+   * A checkpoint is an optimisation of detection, not a precondition for
+   * storing receipts, and with an external signer it is a network call. So
+   * nothing waits for one, and nothing fails over one.
+   *
+   * @param {string} orgId
+   * @param {{ id: string, slug: string }} log
+   * @returns {Promise<void>}
+   */
+  _checkpointSoon(orgId, log) {
+    if (this._checkpointing.has(log.id)) return Promise.resolve();
+    this._checkpointing.add(log.id);
+    const task = this.store.checkpoint(orgId, log.id, this.hubSigner)
+      .then((cp) => { this._witnessOutside(orgId, log.id, cp); })
+      .catch((err) => {
+        console.error(
+          JSON.stringify({ level: 'warn', event: 'checkpoint.failed', log: log.slug, message: err.message }),
+        );
+      })
+      .finally(() => {
+        this._checkpointing.delete(log.id);
+        this._background.delete(task);
+      });
+    this._background.add(task);
+    return task;
+  }
+
+  /**
+   * Checkpoint every log that has grown since its last one. Run on a
+   * schedule: `checkpointEvery` alone leaves the newest receipts of a log
+   * that receives a handful a day uncovered for months, and what no signed
+   * root covers can be removed without contradicting anything.
+   */
+  async checkpointStale() {
+    if (this.config.witnessOnly) return;
+    for (const org of this.db.prepare('SELECT id FROM orgs').all()) {
+      for (const log of this.store.logs(String(org.id))) {
+        if (this._closed) return;
+        if (log.size > this.store.checkpointedSize(log.id)) await this._checkpointSoon(String(org.id), log);
+      }
+    }
+  }
+
+  /**
+   * A log's audit for the console, reused for a minute while the log has not
+   * changed. Auditing checks every signature ever stored, so doing it on
+   * each view let anyone with a console login hold the hub's one thread by
+   * reloading a page. The API's `/audit` always does it afresh.
+   *
+   * @param {string} orgId
+   * @param {any} log
+   * @returns {Promise<{ ok: boolean, size: number, root: string, issues: any[], at: number }>}
+   */
+  _recentAudit(orgId, log) {
+    const cached = this._audits.get(log.id);
+    if (cached && cached.head === log.head && Date.now() - cached.started < 60_000) return cached.result;
+    const started = Date.now();
+    const result = this.store.auditAsync(orgId, log.id).then((r2) => ({ ...r2, at: started }));
+    this._audits.set(log.id, { head: log.head, started, result });
+    result.catch(() => this._audits.delete(log.id));
+    return result;
   }
 
   /**
@@ -2669,7 +2931,9 @@ export class Hub {
       // one ("a b") made this throw outside any handler and took the process
       // down. Nothing here reads the URL's host; links come from _publicUrl.
       url = new URL(req.url ?? '/', 'http://hub.invalid');
-      const matched = this.router.match(req.method ?? 'GET', url.pathname);
+      // HEAD is GET without the body, which Node leaves off by itself. Load
+      // balancers and uptime checks probe with it.
+      const matched = this.router.match(req.method === 'HEAD' ? 'GET' : req.method ?? 'GET', url.pathname);
       if (!matched) {
         throw new StoreError(404, 'not_found', `no route for ${req.method} ${url.pathname}`);
       }
@@ -2808,7 +3072,16 @@ export class Hub {
     // Safe to call twice: shutdown paths overlap (a signal during a restore).
     if (this._closed) return;
     this._closed = true;
-    if (this.server) await new Promise((r) => this.server.close(r));
+    if (this.server) {
+      const closed = new Promise((r) => this.server.close(r));
+      // Agents long-poll for approvals for up to 55 seconds. Answer them now
+      // ("still pending"; they ask again), or a restart waits them out and
+      // whatever is stopping this process kills it first, mid-write.
+      for (const id of this.approvalBus.eventNames()) this.approvalBus.emit(id);
+      const stragglers = setTimeout(() => this.server.closeAllConnections(), 5000);
+      await closed;
+      clearTimeout(stragglers);
+    }
     await this.streams.close();
     await Promise.allSettled([...this._background]);
     this.db.close();
@@ -2868,6 +3141,25 @@ let dummyPasswordHash;
 function clampLimit(raw, fallback, max) {
   const n = raw === null ? fallback : Math.trunc(Number(raw));
   return Number.isFinite(n) ? Math.min(Math.max(n, 1), max) : fallback;
+}
+
+/** Arguments larger than this are shown to an approver in part, and said to be. */
+const INBOX_PARAMS_MAX = 64 * 1024;
+
+/**
+ * An escalated call's arguments, bounded: one enormous request must not make
+ * the page everyone approves from unusable. What is left out is stated, so
+ * nobody approves a part believing it is the whole.
+ *
+ * @param {unknown} params
+ */
+function fitForInbox(params) {
+  const text = canonicalize(params);
+  if (text.length <= INBOX_PARAMS_MAX) return params;
+  return {
+    'NOT SHOWN IN FULL': `these arguments are ${text.length} characters; only the first 8192 are below`,
+    start: text.slice(0, 8192),
+  };
 }
 
 /**

@@ -152,6 +152,19 @@ export function describeDestination(d) {
  * @typedef {{ type: 'receipt'|'audit'|'test', id: string, time: string, org: string, [k: string]: unknown }} StreamEvent
  */
 
+/**
+ * When something happened, for a destination that needs a real time. A
+ * receipt's `ts` is the agent's to write, and one that is not a date threw
+ * while a batch was being encoded: the batch never went, was retried, and
+ * held up everything behind it. When the hub received it is the hub's own.
+ *
+ * @param {unknown} ts
+ * @param {unknown} fallback
+ */
+function realTime(ts, fallback) {
+  return Number.isFinite(Date.parse(String(ts))) ? String(ts) : String(fallback);
+}
+
 /** @param {any} row @param {string} org @returns {StreamEvent} */
 function receiptEvent(row, org) {
   let decision = {};
@@ -164,7 +177,7 @@ function receiptEvent(row, org) {
   return {
     type: 'receipt',
     id: `${row.log_slug}:${row.seq}`,
-    time: row.ts,
+    time: realTime(row.ts, row.received_at),
     org,
     log: row.log_slug,
     seq: row.seq,

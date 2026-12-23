@@ -365,10 +365,8 @@ test('a read-only key cannot mint keys or read the control-plane trail', async (
 
 test('an agent key pinned to one log cannot touch a sibling', async () => {
   const auth = new Auth(hub.store);
-  const other = await api('POST', '/v1/logs', {
-    token: acme.key,
-    body: { slug: 'support', kid: generateIdentity().identity.kid, publicKey: generateIdentity().identity.publicKey },
-  });
+  const { kid, publicKey } = generateIdentity().identity;
+  const other = await api('POST', '/v1/logs', { token: acme.key, body: { slug: 'support', kid, publicKey } });
   const pinned = auth.createKey({
     orgId: acme.org,
     name: 'pinned',
