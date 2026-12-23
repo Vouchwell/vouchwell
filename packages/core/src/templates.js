@@ -21,6 +21,13 @@ const SQL_FIELDS = ['params.sql', 'params.query', 'params.statement'];
 const SHELL_FIELDS = ['params.command', 'params.cmd', 'params.script'];
 
 /**
+ * Argument names a coding agent's tools take a file under. Read, Edit and
+ * Write say `file_path`; Grep and Glob say `path`, and a search of `.env`
+ * prints what is in it just the same.
+ */
+const FILE_FIELDS = ['file_path', 'path', 'notebook_path', 'target_file'];
+
+/**
  * A tool name whose verb is one of `verbs`: `gmail.send_email`,
  * `slack.postMessage`, `send`. The verb must start the name or follow a `.`
  * or `_`, and end it or be followed by `_` or a capital, so `posthog.get`
@@ -224,24 +231,29 @@ export const POLICY_TEMPLATES = deepFreeze([
     title: 'Guardrails for coding agents',
     summary: "Refuse reading or writing secret files and touching the agent's own audit log; a person approves skipping git hooks and shell commands that read secret files.",
     notes: [
-      "Written for Claude Code's tools as `vw hook` records them (Read, Edit, Write, Bash, …), which take `params.file_path` and `params.command`.",
+      "Written for Claude Code's tools as `vw hook` records them (Read, Edit, Write, Grep, Bash, …), which take `params.file_path`, `params.path` and `params.command`.",
       'Pair it with "shell-safety" for destructive commands and force-pushes, and "secrets" for credentials pasted into arguments.',
       'A pattern list, not a sandbox: a shell can reach a file by another name. What it does guarantee is a signed record of every attempt.',
     ],
     policy: {
       rules: [
-        {
-          id: 'coding-agent.secret-files',
-          when: { 'params.file_path': { matches: SECRET_FILE } },
-          then: 'deny',
-          reason: 'secret files (.env, private keys, credentials) are not for an agent to read or write',
-        },
-        {
-          id: 'coding-agent.audit-log',
-          when: { 'params.file_path': { matches: '(^|/)\\.(vouchwell|proofwire)(/|$)' } },
-          then: 'deny',
-          reason: 'an agent does not edit or read its own audit log directly',
-        },
+        ...FILE_FIELDS.flatMap((field) => {
+          const suffix = field === 'file_path' ? '' : `.${field}`;
+          return [
+            {
+              id: `coding-agent.secret-files${suffix}`,
+              when: { [`params.${field}`]: { matches: SECRET_FILE } },
+              then: 'deny',
+              reason: 'secret files (.env, private keys, credentials) are not for an agent to read or write',
+            },
+            {
+              id: `coding-agent.audit-log${suffix}`,
+              when: { [`params.${field}`]: { matches: '(^|/)\\.(vouchwell|proofwire)(/|$)' } },
+              then: 'deny',
+              reason: 'an agent does not edit or read its own audit log directly',
+            },
+          ];
+        }),
         {
           id: 'coding-agent.audit-log-shell',
           when: { 'params.command': { matches: '(^|[\\s/"\'=])\\.(vouchwell|proofwire)(/|\\s|$)' } },

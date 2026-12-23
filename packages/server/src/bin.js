@@ -6,6 +6,7 @@ import { Hub, VERSION, DEFAULT_CONFIG } from './app.js';
 import { resolveDatabase } from './legacy.js';
 import { Auth } from './auth.js';
 import { selfTest } from './signer.js';
+import { numberFrom, every } from './env.js';
 import {
   cmdBackup, cmdVerifyBackup, cmdRestore, cmdReconcile, scheduleBackups,
 } from './backup-cmds.js';
@@ -42,7 +43,7 @@ function configFromEnv() {
   const env = process.env;
   /** @type {any} */
   const config = {};
-  if (env.VOUCHWELL_PORT) config.port = Number(env.VOUCHWELL_PORT);
+  if (env.VOUCHWELL_PORT) config.port = numberFrom('VOUCHWELL_PORT');
   if (env.VOUCHWELL_HOST) config.host = env.VOUCHWELL_HOST;
   // A hub upgraded from before the rename keeps using its proofwire.db.
   const db = resolveDatabase(env.VOUCHWELL_DB ?? DEFAULT_CONFIG.database);
@@ -55,8 +56,8 @@ function configFromEnv() {
   // Only honour X-Forwarded-For when explicitly told to: behind no proxy, it
   // is a header any client can set to evade a per-address rate limit.
   if (env.VOUCHWELL_TRUST_PROXY === '1') config.trustProxy = true;
-  if (env.VOUCHWELL_CHECKPOINT_EVERY) config.checkpointEvery = Number(env.VOUCHWELL_CHECKPOINT_EVERY);
-  if (env.VOUCHWELL_APPROVAL_TTL) config.approvalTtlSeconds = Number(env.VOUCHWELL_APPROVAL_TTL);
+  if (env.VOUCHWELL_CHECKPOINT_EVERY) config.checkpointEvery = numberFrom('VOUCHWELL_CHECKPOINT_EVERY');
+  if (env.VOUCHWELL_APPROVAL_TTL) config.approvalTtlSeconds = numberFrom('VOUCHWELL_APPROVAL_TTL', { min: 1 });
   if (env.VOUCHWELL_WITNESS_ONLY === '1') config.witnessOnly = true;
   // A self-hosted hub whose identity provider is on its own network. Never on
   // a hub whose tenants choose the issuer: see oidc.js.
@@ -76,6 +77,10 @@ const RED = (s) => `[31m${s}[0m`;
 const CYAN = (s) => `[36m${s}[0m`;
 
 async function serve() {
+  // Read before anything starts, so a bad one is an error and not a surprise.
+  const selfcheckMinutes = numberFrom('VOUCHWELL_SELFCHECK_MINUTES', { fallback: 60 });
+  const checkpointMinutes = numberFrom('VOUCHWELL_CHECKPOINT_MINUTES', { fallback: 60 });
+  const sweepMinutes = numberFrom('VOUCHWELL_RETENTION_SWEEP_MINUTES', { fallback: 60 });
   const hub = new Hub(configFromEnv());
   const { url } = await hub.listen();
 
@@ -133,34 +138,35 @@ async function serve() {
   // A hub that never re-reads its own storage is taking itself at its word.
   // Re-verifying every log on a schedule is cheap and is the difference
   // between detecting silent corruption in an hour and in a deposition.
-  const interval = Number(process.env.VOUCHWELL_SELFCHECK_MINUTES ?? 60);
-  if (interval > 0) {
-    const timer = setInterval(() => {
-      for (const org of hub.db.prepare('SELECT id FROM orgs').all()) {
-        for (const log of hub.store.logs(org.id)) {
-          const res = hub.store.audit(org.id, log.id);
-          if (!res.ok) {
-            console.error(
-              JSON.stringify({
-                level: 'error',
-                event: 'selfcheck.failed',
-                org: org.id,
-                log: log.slug,
-                issues: res.issues.slice(0, 5),
-              }),
-            );
-          }
+  if (selfcheckMinutes > 0) every(selfcheckMinutes * 60_000, 'selfcheck.run', async () => {
+    for (const org of hub.db.prepare('SELECT id FROM orgs').all()) {
+      for (const log of hub.store.logs(org.id)) {
+        // Not `audit`: that would stop the hub answering anyone until it is done.
+        const res = await hub.store.auditAsync(org.id, log.id);
+        if (!res.ok) {
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              event: 'selfcheck.failed',
+              org: org.id,
+              log: log.slug,
+              issues: res.issues.slice(0, 5),
+            }),
+          );
         }
       }
-    }, interval * 60_000);
-    timer.unref();
-  }
+    }
+  });
+
+  // Receipts no signed root covers can be removed without contradicting one.
+  // Counting receipts alone leaves a quiet log's newest ones in that state
+  // indefinitely, so logs that have grown are also checkpointed on a clock.
+  if (checkpointMinutes > 0) every(checkpointMinutes * 60_000, 'checkpoint.sweep', () => hub.checkpointStale());
 
   // Retention: clear the content of receipts past each organisation's
   // retention period. Hourly is plenty for a period measured in days; the
   // first run is a minute after start, not at start, so a restart loop can't
   // turn into a pruning loop.
-  const sweepMinutes = Number(process.env.VOUCHWELL_RETENTION_SWEEP_MINUTES ?? 60);
   if (sweepMinutes > 0) {
     const sweep = () => {
       try {
@@ -174,7 +180,7 @@ async function serve() {
       }
     };
     setTimeout(sweep, 60_000).unref();
-    setInterval(sweep, sweepMinutes * 60_000).unref();
+    every(sweepMinutes * 60_000, 'retention', sweep);
   }
 
   if (scheduleBackups(hub.config.database)) {
@@ -215,7 +221,9 @@ async function bootstrap() {
   const orgName = process.env.VOUCHWELL_ORG ?? 'Acme';
   const slug = (process.env.VOUCHWELL_ORG_SLUG ?? orgName).toLowerCase().replace(/[^a-z0-9-]+/g, '-');
   const email = process.env.VOUCHWELL_ADMIN_EMAIL ?? 'admin@example.com';
-  const password = process.env.VOUCHWELL_ADMIN_PASSWORD ?? randomBytes(9).toString('base64url');
+  // Shown below only if it was made here. One the operator chose they already
+  // have, and this output ends up in terminals and container logs.
+  const generated = process.env.VOUCHWELL_ADMIN_PASSWORD ? null : randomBytes(9).toString('base64url');
 
   if (hub.store.orgBySlug(slug)) {
     console.error(RED(`  an organization "${slug}" already exists`));
@@ -225,7 +233,8 @@ async function bootstrap() {
   }
 
   const org = hub.store.createOrg({ slug, name: orgName });
-  const user = auth.userByEmail(email) ?? auth.createUser({ email, password });
+  const known = auth.userByEmail(email);
+  const user = known ?? auth.createUser({ email, password: generated ?? process.env.VOUCHWELL_ADMIN_PASSWORD });
   auth.addMember(org.id, user.id, 'owner');
 
   const agentKey = auth.createKey({
@@ -254,7 +263,8 @@ async function bootstrap() {
   console.error(DIM('  ─────────────────────────────────────────────'));
   console.error(`  org        ${org.slug}  ${DIM(org.id)}`);
   console.error(`  admin      ${email}`);
-  console.error(`  password   ${B(password)}`);
+  console.error(`  password   ${known ? DIM('unchanged: this account already existed')
+    : generated ? B(generated) : DIM('the one in VOUCHWELL_ADMIN_PASSWORD')}`);
   console.error('');
   console.error(B('  API keys') + DIM('  (shown once — they are not stored in recoverable form)'));
   console.error(`  agent      ${CYAN(agentKey.token)}`);
@@ -723,5 +733,11 @@ if (!COMMANDS[command]) {
   console.error(`unknown command "${command}" — try: ${Object.keys(COMMANDS).join(', ')}`);
   process.exitCode = 2;
 } else {
-  await COMMANDS[command]();
+  try {
+    await COMMANDS[command]();
+  } catch (err) {
+    console.error(RED(`  ${/** @type {Error} */ (err).message}`));
+    if (process.env.VOUCHWELL_DEBUG) console.error(/** @type {Error} */ (err).stack);
+    process.exitCode = 1;
+  }
 }

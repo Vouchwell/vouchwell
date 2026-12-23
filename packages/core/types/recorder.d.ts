@@ -63,6 +63,13 @@ export type RecorderOptions = {
      * Decide and record, but never block.
      */
     monitor?: boolean;
+    /**
+     * Which redacted copies receipts
+     * carry beside their commitments; `all` unless set. One is signed into the
+     * receipt, so shredding cannot take it out again: for arguments that hold
+     * personal data the redactor does not know (names, addresses), use `none`.
+     */
+    previews?: 'all' | 'params' | 'none';
 };
 /**
  * @typedef {object} RecorderOptions
@@ -79,8 +86,16 @@ export type RecorderOptions = {
  * @property {(target: string, params: unknown) => Record<string, number>} [metrics]
  *   The clear-text numbers budgets aggregate over, e.g. `{ amount_usd: 45 }`.
  * @property {boolean} [monitor]  Decide and record, but never block.
+ * @property {'all' | 'params' | 'none'} [previews]  Which redacted copies receipts
+ *   carry beside their commitments; `all` unless set. One is signed into the
+ *   receipt, so shredding cannot take it out again: for arguments that hold
+ *   personal data the redactor does not know (names, addresses), use `none`.
  */
 export declare class Recorder {
+    previews: {
+        params: boolean;
+        result: boolean;
+    };
     log: import("./log.js").ProofLog;
     policy: Pick<import("./policy.js").Policy, "decide"> | null;
     approver: ((req: {

@@ -315,3 +315,28 @@ test('generating every proof for a large tree is not quadratic', () => {
 
   assert.ok(ms < 5000, `generating ${n} proofs took ${ms}ms — this has gone quadratic again`);
 });
+
+test("the tree's own proofs match the reference at every size it has ever had", () => {
+  const n = 70;
+  const l = leaves(n);
+  const tree = new MerkleTree(l);
+  for (let size = 1; size <= n; size++) {
+    const then = l.slice(0, size);
+    assert.deepEqual(tree.rootAt(size), merkleRoot(then));
+    for (let i = 0; i < size; i++) assert.deepEqual(tree.inclusionProof(i, size), inclusionProof(then, i), `leaf ${i} of ${size}`);
+    for (let from = 0; from <= size; from++) {
+      assert.deepEqual(tree.consistencyProof(from, size), consistencyProof(then, from), `${from} to ${size}`);
+    }
+  }
+  assert.throws(() => tree.consistencyProof(3, n + 1), RangeError);
+  assert.throws(() => tree.inclusionProof(0, n + 1), RangeError);
+  assert.throws(() => tree.rootAt(1.5), RangeError);
+});
+
+test('checking a long log against many checkpoints is quick', () => {
+  // Each proof used to hash the whole tree again: 3 s for this, now 1 ms.
+  const tree = new MerkleTree(leaves(20_000));
+  const started = performance.now();
+  for (let i = 1; i <= 100; i++) tree.consistencyProof(i * 199);
+  assert.ok(performance.now() - started < 1000, `took ${Math.round(performance.now() - started)} ms`);
+});

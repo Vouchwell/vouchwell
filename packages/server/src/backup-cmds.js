@@ -4,6 +4,7 @@ import { DEFAULT_CONFIG } from './app.js';
 import { backup, verifyBackup, restore, reconcile, prune } from './backup.js';
 import { witnessJournalPath } from './witness-journal.js';
 import { resolveDatabase } from './legacy.js';
+import { numberFrom, every } from './env.js';
 
 /**
  * The operator-facing half of backup and restore.
@@ -204,8 +205,8 @@ export async function cmdReconcile() {
  */
 export function scheduleBackups(database) {
   const dir = process.env.VOUCHWELL_BACKUP_DIR;
-  const hours = Number(process.env.VOUCHWELL_BACKUP_HOURS ?? 6);
-  const keep = Number(process.env.VOUCHWELL_BACKUP_KEEP ?? 14);
+  const hours = numberFrom('VOUCHWELL_BACKUP_HOURS', { fallback: 6 });
+  const keep = Math.floor(numberFrom('VOUCHWELL_BACKUP_KEEP', { min: 1, fallback: 14 }));
   if (!dir || hours <= 0) return null;
 
   const run = () => {
@@ -235,7 +236,5 @@ export function scheduleBackups(database) {
     }
   };
 
-  const timer = setInterval(run, hours * 3_600_000);
-  timer.unref();
-  return timer;
+  return every(hours * 3_600_000, 'backup', run);
 }

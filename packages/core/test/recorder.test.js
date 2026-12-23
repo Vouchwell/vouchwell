@@ -244,3 +244,27 @@ test('a metric that is not a finite number fails its budget closed, and is not r
   }
   assert.equal(log.audit().ok, true);
 });
+
+test('a call that went through is reported as one, even if recording its result failed', async () => {
+  const { log, rec } = (() => {
+    const l = ProofLog.create(fs.mkdtempSync(path.join(os.tmpdir(), 'vw-rec-')));
+    return { log: l, rec: new Recorder({ log: l, agent: 'a', principal: 'p' }) };
+  })();
+  const append = log.append.bind(log);
+  log.append = (a) => {
+    if (a.phase === 'outcome') throw new Error('ENOSPC: no space left on device');
+    return append(a);
+  };
+  /** @type {string[]} */
+  const warned = [];
+  const onWarning = (/** @type {Error} */ w) => warned.push(w.message);
+  process.on('warning', onWarning);
+  // Thrown, this would read as the refund failing, and be tried again.
+  assert.equal(await rec.run('refund', { amount: 5 }, () => 'refunded'), 'refunded');
+  await assert.rejects(rec.run('refund', {}, () => { throw new Error('card declined'); }), /card declined/);
+  await new Promise((r) => setImmediate(r));
+  process.off('warning', onWarning);
+  assert.equal(warned.length, 2);
+  assert.match(warned[0], /refund ran, but its result could not be recorded/);
+  assert.deepEqual(log.entries.map((r) => r.phase), ['intent', 'intent']);
+});

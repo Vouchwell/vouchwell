@@ -141,9 +141,25 @@ export declare class History {
      */
     now: number | undefined;
     /**
+     * For each entry, the latest time any entry up to it carries. Looking
+     * back from the end can stop where this falls behind the window: nothing
+     * earlier is in it, even if a clock stepped back somewhere. Without it
+     * every decision read the log's whole history, once per limit.
+     * @type {number[]}
+     */
+    _latest: number[];
+    /**
      * @param {import('./receipt.js').Receipt[]} entries
      */
     constructor(entries?: import('./receipt.js').Receipt[]);
+    /**
+     * The entries that may fall after `cutoff`, oldest first.
+     *
+     * @param {number} cutoff
+     * @returns {import('./receipt.js').Receipt[]}
+     * @private
+     */
+    private _since;
     /**
      * @param {import('./receipt.js').Receipt} receipt
      */

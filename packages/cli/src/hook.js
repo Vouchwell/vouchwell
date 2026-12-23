@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ProofLog, LogAppender, History, parseWindow, entryHash, canonicalize, withLock, lockIsBusy } from '@vouchwell/core';
+import {
+  ProofLog, LogAppender, History, parseWindow, entryHash, canonicalize, withLock, lockIsBusy, ignoreSecrets,
+} from '@vouchwell/core';
+import { extractMetricsChecked, validateMetrics } from '@vouchwell/proxy';
 
 // The writer lock lives in the core now, shared with `vw proxy`; re-exported for
 // this module's callers and tests.
@@ -189,6 +192,7 @@ export function handleEvent(args, deps, text) {
     const { dir, config } = deps.loadConfig(args);
     const settings = { ...(config.hook ?? {}) };
     monitor = !args.enforce && (args.monitor === true || (settings.monitor ?? config.monitor) === true);
+    validateMetrics(config.metrics);
     return withLock(dir, () => {
       const log = openOrCreate(dir);
       const ctx = {
@@ -204,6 +208,7 @@ export function handleEvent(args, deps, text) {
         },
         namespace: args.namespace ?? settings.namespace ?? client,
         previews: previewsFor(args.previews ?? settings.previews ?? 'params'),
+        metrics: config.metrics,
         // Where SessionEnd writes the log as a bundle, if anywhere.
         evidence: typeof (args.evidence ?? settings.evidence) === 'string' ? (args.evidence ?? settings.evidence) : null,
       };
@@ -233,8 +238,11 @@ export function handleEvent(args, deps, text) {
 function pre(ctx, event, policy) {
   const target = `${ctx.namespace}.${event.tool_name}`;
   const params = event.tool_input ?? {};
+  // A coding agent calls MCP servers too (`mcp__stripe__refund`), and a budget
+  // over what they spend needs the amounts read out as `vw proxy` reads them.
+  const { metrics, unreadable } = extractMetricsChecked(ctx.metrics ?? {}, target, params);
   let decision = policy.decide(
-    { kind: 'tool_call', target, params, metrics: {}, actor: ctx.actor },
+    { kind: 'tool_call', target, params, metrics, actor: ctx.actor, unreadableMetrics: unreadable },
     new History(ctx.log.recent(historyWindow(policy))),
   );
   const client = CLIENTS[ctx.client];
@@ -253,19 +261,19 @@ function pre(ctx, event, policy) {
   const key = callKey(event);
 
   if (decision.outcome === 'deny') {
-    append(ctx, { target, params, decision, result: null, phase: 'atomic' });
+    append(ctx, { target, params, metrics, decision, result: null, phase: 'atomic' });
     respond(ctx.client, 'deny', `Refused by Vouchwell policy: ${decision.reason}`);
     return 0;
   }
   if (decision.outcome === 'escalate') {
     // The client's user is the approver: they are asked, and the receipts
     // are written once it is known whether the call ran.
-    pending[key] = { session: ctx.actor.session, target, decision, asked: true, at: new Date().toISOString() };
+    pending[key] = { session: ctx.actor.session, target, decision, metrics, asked: true, at: new Date().toISOString() };
     writePending(ctx.dir, pending);
     respond(ctx.client, 'ask', `Vouchwell policy asks for a person: ${decision.reason}`);
     return 0;
   }
-  const intent = append(ctx, { target, params, decision, result: null, phase: 'intent' });
+  const intent = append(ctx, { target, params, metrics, decision, result: null, phase: 'intent' });
   pending[key] = { session: ctx.actor.session, target, decision, intent: entryHash(intent), at: new Date().toISOString() };
   writePending(ctx.dir, pending);
   return 0;
@@ -318,7 +326,7 @@ function after(ctx, name, event) {
       reason: `${call.decision.reason} — approved in ${CLIENTS[ctx.client].label}`,
       approval: { by: `${ctx.client}:user`, at },
     };
-    ref = entryHash(append(ctx, { target, params, decision, result: null, phase: 'intent' }));
+    ref = entryHash(append(ctx, { target, params, metrics: call.metrics, decision, result: null, phase: 'intent' }));
   }
   if (ref) {
     append(ctx, { target, params, decision, result, phase: 'outcome', ref });
@@ -388,6 +396,20 @@ function hookCommand(args, client) {
 }
 
 /**
+ * Every command an earlier install may have written: with `--monitor` and
+ * without. Matching only the one asked for now, installing to enforce over a
+ * monitoring hook left both, recording each call twice, and uninstalling
+ * without repeating the flag removed nothing and said it had.
+ *
+ * @param {any} args
+ * @param {string} client
+ */
+function ourCommands(args, client) {
+  if (typeof args.command === 'string') return new Set([args.command]);
+  return new Set([true, false].map((monitor) => hookCommand({ ...args, monitor }, client)));
+}
+
+/**
  * The events a client is hooked on, in its own names.
  *
  * @param {string} client
@@ -415,17 +437,17 @@ function readSettings(file) {
  * lists them per event.
  *
  * @param {any} settings
- * @param {string} command
+ * @param {Set<string>} ours
  * @param {string} client
  */
-function withoutOurs(settings, command, client) {
+function withoutOurs(settings, ours, client) {
   const hooks = { ...(settings.hooks ?? {}) };
   for (const event of hookedEvents(client)) {
     if (!Array.isArray(hooks[event])) continue;
     const kept = client === 'cursor'
-      ? hooks[event].filter((/** @type {any} */ h) => h?.command !== command)
+      ? hooks[event].filter((/** @type {any} */ h) => !ours.has(h?.command))
       : hooks[event]
-        .map((/** @type {any} */ group) => ({ ...group, hooks: (group.hooks ?? []).filter((/** @type {any} */ h) => h?.command !== command) }))
+        .map((/** @type {any} */ group) => ({ ...group, hooks: (group.hooks ?? []).filter((/** @type {any} */ h) => !ours.has(h?.command)) }))
         .filter((/** @type {any} */ group) => group.hooks.length > 0);
     if (kept.length) hooks[event] = kept;
     else delete hooks[event];
@@ -440,7 +462,7 @@ function install(args) {
   const file = settingsPath(args, client);
   const command = hookCommand(args, client);
   const settings = readSettings(file);
-  const hooks = withoutOurs(settings, command, client);
+  const hooks = withoutOurs(settings, ourCommands(args, client), client);
   for (const event of hookedEvents(client)) {
     if (client === 'cursor') {
       // Cursor lets a call through when a hook crashes, unless told otherwise.
@@ -480,11 +502,11 @@ function uninstall(args) {
     return 0;
   }
   const settings = readSettings(file);
-  const hooks = withoutOurs(settings, command, client);
+  const hooks = withoutOurs(settings, ourCommands(args, client), client);
   const next = { ...settings, hooks };
   if (Object.keys(hooks).length === 0) delete next.hooks;
   fs.writeFileSync(file, JSON.stringify(next, null, 2) + '\n');
-  ok(`removed ${c.cyan(command)} from ${file}`);
+  ok(`removed ${c.cyan(command.replace(/ --monitor$/, ''))} from ${file}`);
   return 0;
 }
 
@@ -569,12 +591,17 @@ function respond(client, decision, reason) {
 
 /**
  * @param {any} ctx
- * @param {{ target: string, params: unknown, decision: any, result: any, phase: 'atomic'|'intent'|'outcome', ref?: string }} a
+ * @param {{ target: string, params: unknown, metrics?: Record<string, number>, decision: any, result: any,
+ *   phase: 'atomic'|'intent'|'outcome', ref?: string }} a  `metrics` only on the receipt that commits the
+ *   call: on its outcome too, every budget would count it twice.
  */
 function append(ctx, a) {
   return ctx.log.append({
     actor: ctx.actor,
-    action: { kind: 'tool_call', target: a.target, params: a.params },
+    action: {
+      kind: 'tool_call', target: a.target, params: a.params,
+      ...(a.metrics && Object.keys(a.metrics).length ? { metrics: a.metrics } : {}),
+    },
     decision: a.decision,
     result: a.result,
     phase: a.phase,
@@ -625,7 +652,12 @@ function callKey(event) {
 function openOrCreate(dir) {
   // Opened or created in one step each, never "check, then act": the hook
   // lock is held, but a log is a directory anyone can write to.
-  if (readIfPresent(path.join(dir, 'config.json')) !== null) return LogAppender.open(dir);
+  if (readIfPresent(path.join(dir, 'config.json')) !== null) {
+    // Logs earlier versions made here had nothing keeping their signing key out of
+    // git, in a project whose agent commits.
+    ignoreSecrets(dir);
+    return LogAppender.open(dir);
+  }
   const log = ProofLog.create(dir);
   err(`vouchwell hook: started a new log at ${dir} (${log.logId})`);
   return LogAppender.open(dir);

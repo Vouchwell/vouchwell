@@ -79,6 +79,23 @@ export declare class Auth {
      * @param {string} userId
      */
     membership(orgId: string, userId: string): Record<string, import("node:sqlite").SQLOutputValue> | null;
+    /**
+     * How many owners an organisation has.
+     *
+     * @param {string} orgId
+     * @returns {number}
+     */
+    ownerCount(orgId: string): number;
+    /**
+     * Take a person out of an organisation. Their account stays, with whatever
+     * other organisations it belongs to. Access ends at once: a session's
+     * organisations are looked up on every request.
+     *
+     * @param {string} orgId
+     * @param {string} userId
+     * @returns {boolean}  Whether they were a member.
+     */
+    removeMember(orgId: string, userId: string): boolean;
     /** @param {string} orgId */
     members(orgId: string): Record<string, import("node:sqlite").SQLOutputValue>[];
     /**
@@ -200,7 +217,7 @@ export declare function requireLog(principal: Principal | null, logId: string): 
  * near-identical implementations would mean two places to get consumption
  * wrong, and consumption is where these flows fail.
  *
- * Four rules, each closing a specific hole:
+ * Five rules, each closing a specific hole:
  *
  *   - **The token is never stored.** Only its hash. A database leak does not
  *     hand the attacker a working reset link for every account.
@@ -211,6 +228,11 @@ export declare function requireLog(principal: Principal | null, logId: string): 
  *   - **Setting a password revokes every session.** A reset exists because
  *     someone may have lost control of the account; leaving the attacker's
  *     session alive defeats the entire point.
+ *   - **An invitation never sets the password of an account that is already
+ *     someone's.** The link goes to the admin who asked for it, and accounts
+ *     are shared across the hub's organisations. For an account that exists
+ *     outside the inviting organisation, accepting asks for its current
+ *     password and only adds the membership (see `claimed`).
  */
 export declare class Tokens {
     auth: Auth;
@@ -248,13 +270,60 @@ export declare class Tokens {
      */
     peek(token: string, kind?: 'invite' | 'reset'): object | null;
     /**
-     * Consume a token and set the password.
+     * Whether an account is already someone's, beyond a pending invitation from
+     * `orgId`: it has a password, a single sign-on identity, or a place in
+     * another organisation.
+     *
+     * An invitation link is handed to the admin who asked for it. If redeeming
+     * one could set the password of such an account, any organisation's admin
+     * could invite a person from another organisation, open the link
+     * themselves, and sign in as that person everywhere they belong.
+     *
+     * @param {string} userId
+     * @param {string | null} orgId
+     * @returns {boolean}
+     */
+    claimed(userId: string, orgId: string | null): boolean;
+    /**
+     * What redeeming a token will do: `set` a new password, or `join` an
+     * organisation with the account's current one.
+     *
+     * @param {{ kind: string, user_id: string, org_id: string | null }} row  From `peek`.
+     * @returns {'set' | 'join'}
+     */
+    mode(row: {
+        kind: string;
+        user_id: string;
+        org_id: string | null;
+    }): 'set' | 'join';
+    /**
+     * Invitations to one organisation that are still open, for people who are
+     * not members of it yet.
+     *
+     * @param {string} orgId
+     * @returns {{ email: string, role: string, expiresAt: string }[]}
+     */
+    openInvites(orgId: string): {
+        email: string;
+        role: string;
+        expiresAt: string;
+    }[];
+    /**
+     * Cancel a person's open invitations to an organisation.
+     *
+     * @param {string} orgId
+     * @param {string} userId
+     */
+    cancelInvites(orgId: string, userId: string): void;
+    /**
+     * Consume a token: set the account's password, or, for an invitation to an
+     * account that is already someone's, check its current one. See `mode`.
      *
      * @param {object} args
      * @param {string} args.token
-     * @param {string} args.password
+     * @param {string} args.password  The new password, or in `join` mode the current one.
      * @param {'invite'|'reset'} [args.kind]
-     * @returns {{ user: object, orgId: string|null }}
+     * @returns {{ user: object, orgId: string|null, mode: 'set' | 'join' }}
      */
     redeem(args: {
         token: string;
@@ -263,5 +332,6 @@ export declare class Tokens {
     }): {
         user: object;
         orgId: string | null;
+        mode: 'set' | 'join';
     };
 }

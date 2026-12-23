@@ -50,7 +50,11 @@ declare const page: (html: string, status?: number, headers?: Record<string, str
  * @param {string} route
  * @param {Extra} [extra]  What a form action wants shown once on the page it lands on.
  */
-export declare function renderConsole(hub: import('./app.js').Hub, ctx: import('./http.js').Ctx, route: string, extra?: Extra): {
+export declare function renderConsole(hub: import('./app.js').Hub, ctx: import('./http.js').Ctx, route: string, extra?: Extra): Promise<{
+    __html: string;
+    status: number;
+    headers: Record<string, string>;
+}> | {
     __html: string;
     status: number;
     headers: Record<string, string>;
@@ -66,6 +70,14 @@ export type Extra = {
     secret?: {
         name: string;
         secret: string;
+    } | undefined;
+    /**
+     * An invitation link, shown this once.
+     */
+    invite?: {
+        email: string;
+        link: string;
+        expiresAt: string;
     } | undefined;
     /**
      * Test deliveries.

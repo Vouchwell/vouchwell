@@ -133,12 +133,18 @@ export declare class Hub {
         auth: RateLimiter;
         account: RateLimiter;
     };
+    /** @type {Map<string, { head: string, started: number, result: Promise<any> }>} */
+    _audits: Map<string, {
+        head: string;
+        started: number;
+        result: Promise<any>;
+    }>;
     /** Identity providers' endpoints and keys, by issuer. See `_oidcProvider`. */
     _oidcCache: Map<any, any>;
     /** Wakes long-polling approval waiters the moment a human decides. */
     approvalBus: EventEmitter<[never]>;
-    /** @type {number} */
-    _sinceCheckpoint: number;
+    /** Logs with a checkpoint being signed, so a burst asks for one, not many. @type {Set<string>} */
+    _checkpointing: Set<string>;
     startedAt: string;
     /**
      * Outside witnessing, one queue per (organisation, log, witness): a
@@ -206,6 +212,80 @@ export declare class Hub {
      */
     _assertMayGrant(principal: import('./auth.js').Principal, role: string, userId?: string): void;
     /**
+     * Throw if taking the owner role from this person would leave the
+     * organisation with no owner: nobody could then make one, or set up SSO.
+     *
+     * @param {string} orgId
+     * @param {string | undefined} userId
+     */
+    _assertNotLastOwner(orgId: string, userId: string | undefined): void;
+    /**
+     * Take a person out of the caller's organisation: the API and the console
+     * both come through here.
+     *
+     * @param {import('./http.js').Ctx} ctx
+     * @param {string} userId
+     * @param {string} via
+     */
+    _removeMember(ctx: import('./http.js').Ctx, userId: string, via: string): {
+        id: string;
+        email: any;
+        removed: boolean;
+        keysTheyMade: {
+            id: any;
+            name: any;
+        }[];
+    };
+    /**
+     * Invite someone: the API and the console both come through here.
+     *
+     * Three cases. A new address gets an account and a membership at once, both
+     * useless until the link sets a password. Someone already in this
+     * organisation has their role changed, and gets a link only if they never
+     * finished signing up. Anyone else on the hub gets a link and nothing more:
+     * it asks for the password they already have, and joins them when they
+     * give it. That last case must never hand out a way to *set* a password,
+     * because the link goes to whoever asked for it (see `Tokens.claimed`).
+     *
+     * @param {import('./http.js').Ctx} ctx
+     * @param {string} email
+     * @param {string} role
+     */
+    _invite(ctx: import('./http.js').Ctx, email: string, role: string): {
+        email: import("node:sqlite").SQLOutputValue;
+        role: string;
+        link: null;
+        expiresAt: null;
+        note: string;
+    } | {
+        email: import("node:sqlite").SQLOutputValue;
+        role: string;
+        expiresAt: string;
+        link: string;
+        note: string;
+    };
+    /**
+     * Redeem an invitation or reset, for the API and the console. When the
+     * password given is one being checked rather than set, failures count
+     * against the account's sign-in limit like any other wrong password.
+     *
+     * @param {import('./http.js').Ctx} ctx
+     * @param {string} token
+     * @param {string} password
+     * @param {string} [via]
+     */
+    _redeem(ctx: import('./http.js').Ctx, token: string, password: string, via?: string): {
+        user: object;
+        cookies: string[];
+    };
+    /**
+     * The one log this caller's key is pinned to, or null for a caller that
+     * may see the whole organisation.
+     *
+     * @param {import('./auth.js').Principal} principal
+     */
+    _pinnedTo(principal: import('./auth.js').Principal): string | null;
+    /**
      * Resolve a `:log` path segment, which may be an id or a slug, within the
      * caller's org and no other.
      *
@@ -214,6 +294,45 @@ export declare class Hub {
      */
     _log(principal: import('./auth.js').Principal, ref: string): Record<string, import("node:sqlite").SQLOutputValue>;
     _routes(): void;
+    /**
+     * Checkpoint a log in the background, and send it to be witnessed.
+     *
+     * A checkpoint is an optimisation of detection, not a precondition for
+     * storing receipts, and with an external signer it is a network call. So
+     * nothing waits for one, and nothing fails over one.
+     *
+     * @param {string} orgId
+     * @param {{ id: string, slug: string }} log
+     * @returns {Promise<void>}
+     */
+    _checkpointSoon(orgId: string, log: {
+        id: string;
+        slug: string;
+    }): Promise<void>;
+    /**
+     * Checkpoint every log that has grown since its last one. Run on a
+     * schedule: `checkpointEvery` alone leaves the newest receipts of a log
+     * that receives a handful a day uncovered for months, and what no signed
+     * root covers can be removed without contradicting anything.
+     */
+    checkpointStale(): Promise<void>;
+    /**
+     * A log's audit for the console, reused for a minute while the log has not
+     * changed. Auditing checks every signature ever stored, so doing it on
+     * each view let anyone with a console login hold the hub's one thread by
+     * reloading a page. The API's `/audit` always does it afresh.
+     *
+     * @param {string} orgId
+     * @param {any} log
+     * @returns {Promise<{ ok: boolean, size: number, root: string, issues: any[], at: number }>}
+     */
+    _recentAudit(orgId: string, log: any): Promise<{
+        ok: boolean;
+        size: number;
+        root: string;
+        issues: any[];
+        at: number;
+    }>;
     /**
      * Send the latest checkpoint of each of an organisation's logs to its
      * outside witnesses, and wait for them to answer.

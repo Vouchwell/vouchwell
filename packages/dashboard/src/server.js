@@ -1,6 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { ProofLog, findUnfinished } from '@vouchwell/core';
 
@@ -50,9 +51,19 @@ const COMMON_HEADERS = {
  * @param {unknown} body
  */
 function json(res, status, body) {
-  const text = JSON.stringify(body);
+  send(res, status, JSON.stringify(body));
+}
+
+/**
+ * @param {http.ServerResponse} res
+ * @param {number} status
+ * @param {string} text  JSON.
+ * @param {Record<string, string>} [headers]
+ */
+function send(res, status, text, headers = {}) {
   res.writeHead(status, {
     ...COMMON_HEADERS,
+    ...headers,
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(text),
     // This page renders log contents, which are attacker-influenced strings.
@@ -145,6 +156,57 @@ function summarise(r) {
 }
 
 /**
+ * Everything the page shows of a log, verified as it stands now.
+ *
+ * @param {string} dir
+ */
+function snapshot(dir) {
+  // Reopened each time: the proxy is appending to this file while we watch,
+  // and a cached handle would show a stale tree.
+  const log = ProofLog.open(dir, { readOnly: true });
+  const audit = log.audit();
+  const open = findUnfinished(log.entries);
+  const brief = (/** @type {any[]} */ list) => list.map((u) => ({ seq: u.seq, ts: u.ts, target: u.target }));
+  return {
+    log: log.logId,
+    created: log.config.created,
+    size: log.size,
+    root: log.root,
+    head: log.head,
+    keys: Object.keys(log.keyring),
+    checkpoints: log.checkpoints().map((c) => ({
+      size: c.body.size,
+      root: c.body.root,
+      ts: c.body.ts,
+      witnesses: c.sigs.filter((s) => s.role === 'witness').length,
+    })),
+    audit: { ok: audit.ok, issues: audit.issues, torn: log.torn !== null },
+    // Authorised and sent, never answered: what a process killed
+    // mid-action leaves behind. inFlight is recent enough to be running.
+    unfinished: {
+      unfinished: brief(open.unfinished),
+      abandoned: brief(open.abandoned),
+      inFlight: brief(open.inFlight),
+    },
+    entries: log.entries.map(summarise),
+  };
+}
+
+/**
+ * What a snapshot of a log depends on, as a string: its files, and the
+ * minute, since a call becomes unfinished by the clock alone.
+ *
+ * @param {string} dir
+ */
+function version(dir) {
+  const files = ['entries.jsonl', 'checkpoints.jsonl', 'keyring.json', 'config.json'].map((f) => {
+    const s = fs.statSync(path.join(dir, f), { throwIfNoEntry: false });
+    return s ? `${s.size}.${s.mtimeMs}.${s.ino}` : '-';
+  });
+  return `"${createHash('sha256').update([Math.floor(Date.now() / 60_000), ...files].join('|')).digest('hex').slice(0, 24)}"`;
+}
+
+/**
  * @param {object} opts
  * @param {string} opts.dir
  * @param {number} [opts.port]
@@ -175,6 +237,11 @@ export function createServer(opts) {
   const root = path.resolve(PUBLIC);
   /** @type {Set<string>} */
   let hosts = new Set();
+  // The page asks every few seconds, and verifying a log checks every
+  // signature in it. Nothing is checked twice until a file, or the minute,
+  // changes.
+  /** @type {{ tag: string, text: string } | null} */
+  let latest = null;
 
   const server = http.createServer((req, res) => {
     if (!hosts.has(String(req.headers.host ?? '').toLowerCase())) {
@@ -187,35 +254,13 @@ export function createServer(opts) {
       // throw from a request handler would end the process.
       const url = new URL(req.url ?? '/', 'http://dashboard.invalid');
       if (url.pathname === '/api/log') {
-        // Reopened per request: the proxy is appending to this file while we
-        // watch, and a cached handle would show a stale tree.
-        const log = ProofLog.open(opts.dir, { readOnly: true });
-        const audit = log.audit();
-        const open = findUnfinished(log.entries);
-        const brief = (/** @type {any[]} */ list) => list.map((u) => ({ seq: u.seq, ts: u.ts, target: u.target }));
-        return json(res, 200, {
-          log: log.logId,
-          created: log.config.created,
-          size: log.size,
-          root: log.root,
-          head: log.head,
-          keys: Object.keys(log.keyring),
-          checkpoints: log.checkpoints().map((c) => ({
-            size: c.body.size,
-            root: c.body.root,
-            ts: c.body.ts,
-            witnesses: c.sigs.filter((s) => s.role === 'witness').length,
-          })),
-          audit: { ok: audit.ok, issues: audit.issues },
-          // Authorised and sent, never answered: what a process killed
-          // mid-action leaves behind. inFlight is recent enough to be running.
-          unfinished: {
-            unfinished: brief(open.unfinished),
-            abandoned: brief(open.abandoned),
-            inFlight: brief(open.inFlight),
-          },
-          entries: log.entries.map(summarise),
-        });
+        const tag = version(opts.dir);
+        if (latest?.tag !== tag) latest = { tag, text: JSON.stringify(snapshot(opts.dir)) };
+        if (req.headers['if-none-match'] === tag) {
+          res.writeHead(304, { ...COMMON_HEADERS, etag: tag });
+          return res.end();
+        }
+        return send(res, 200, latest.text, { etag: tag, 'cache-control': 'no-cache' });
       }
 
       const entryMatch = /^\/api\/entry\/(\d+)$/.exec(url.pathname);

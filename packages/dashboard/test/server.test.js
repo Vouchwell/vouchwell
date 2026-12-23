@@ -149,3 +149,47 @@ test('an action authorised and sent but never answered is listed as unfinished',
     server.close();
   }
 });
+
+test('an unchanged log is not verified again for every look at it', async () => {
+  const dir = ProofLogDir();
+  const log = ProofLog.open(dir);
+  const add = () => log.append({
+    actor: { agent: 'a', runtime: 'test', session: 's', principal: 'p' },
+    action: { kind: 'tool_call', target: 't', params: {} }, decision: { outcome: 'allow', policy: 'p', rules: [] },
+  });
+  add();
+  const { server, port } = await start(dir);
+  const ask = (/** @type {string} */ tag = '') => fetch(`http://127.0.0.1:${port}/api/log`, { headers: tag ? { 'if-none-match': tag } : {} });
+  try {
+    const first = await ask();
+    const tag = String(first.headers.get('etag'));
+    assert.equal((await first.json()).size, 1);
+    // The minute is part of the version, so a test crossing one sees a new one.
+    const again = await ask(tag);
+    if (again.headers.get('etag') === tag) assert.equal(again.status, 304);
+
+    add();
+    const grown = await ask(tag);
+    assert.equal(grown.status, 200);
+    assert.equal((await grown.json()).size, 2);
+
+    // And an edit in place is noticed, not served from before.
+    const file = path.join(dir, 'entries.jsonl');
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('"target":"t"', '"target":"x"'));
+    assert.equal((await (await ask(tag)).json()).audit.ok, false);
+  } finally {
+    server.close();
+  }
+});
+
+test('a log whose last write was cut short is shown, and said to be that', async () => {
+  const dir = ProofLogDir();
+  fs.appendFileSync(path.join(dir, 'entries.jsonl'), '{"v":1,"lo');
+  const { server, port } = await start(dir);
+  try {
+    const body = JSON.parse((await get(port, '/api/log', `127.0.0.1:${port}`)).body);
+    assert.deepEqual([body.audit.ok, body.audit.torn, body.audit.issues.length], [false, true, 1]);
+  } finally {
+    server.close();
+  }
+});

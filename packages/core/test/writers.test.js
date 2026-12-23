@@ -80,7 +80,7 @@ test('a budget counts what another writer spent', async () => {
   await assert.rejects(second.run('refund', { amount: 60 }, () => 'ok'), PolicyDenied, '$60 + $60 is over the $100 cap, whichever process spent it');
 });
 
-test('opening a log reads a last line with no newline, and refuses one that is not JSON', () => {
+test('opening a log reads a last line with no newline, and an audit reports one that is not JSON', () => {
   const dir = freshLog();
   record(ProofLog.open(dir), 't');
   const file = path.join(dir, 'entries.jsonl');
@@ -88,7 +88,15 @@ test('opening a log reads a last line with no newline, and refuses one that is n
   fs.writeFileSync(file, line); // no trailing newline
   assert.equal(ProofLog.open(dir, { readOnly: true }).size, 1);
   fs.writeFileSync(file, `${line}\n{"seq": 1, "trunc`);
-  assert.throws(() => ProofLog.open(dir, { readOnly: true }), /line 2 is not valid JSON/);
+  const reader = ProofLog.open(dir, { readOnly: true });
+  assert.equal(reader.size, 1, 'the receipts before it can still be read');
+  assert.equal(reader.audit().ok, false);
+  assert.match(reader.audit().issues[0].message, /never finished \(17 bytes\)/);
+  assert.equal(fs.readFileSync(file, 'utf8'), `${line}\n{"seq": 1, "trunc`, 'reading changes nothing');
+
+  // Anywhere but the end, a broken line is damage and not an interruption.
+  fs.writeFileSync(file, `{"broken\n${line}\n{"seq": 1, "trunc`);
+  assert.throws(() => ProofLog.open(dir, { readOnly: true }), /line 1 is not valid JSON/);
 });
 
 // Opening a log takes no lock, so it can catch another writer halfway through

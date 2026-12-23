@@ -5,6 +5,117 @@ up to 0.5.0 `proofwire` and `@proof_wire/*` — release together at the same ver
 
 ## Unreleased
 
+A review of the whole codebase. **Anyone running a hub or a witness for more
+than one organisation should upgrade**: the first two entries let one
+organisation act as another's people, and let a witness sign two histories.
+
+What may need a change on your side:
+
+- A policy with a misspelled or impossible part no longer loads, and the error
+  names it. `vw policy test <file>` tries one without putting it in use.
+- A flag a command does not take is an error (exit 2), not ignored.
+- `vw proxy` with a hub configured does not start when it has no policy at all:
+  the hub unreachable, no copy of its policy from an earlier run, no local one.
+- An invitation to someone who already has an account asks for their password.
+  `POST /v1/invites` returns `link: null` for someone already in the organisation,
+  and `POST /v1/members` refuses an account from elsewhere (`409 use_invite`).
+- More values count as credentials, so `denySecrets` stops more.
+- The hub adds two indexes at its first start (migration 014).
+
+### Security
+
+- **An organisation's admin could take over any account on the same hub.**
+  Accounts are shared across organisations, and accepting an invitation set the
+  account's password. The link goes to the admin who asked for it, so inviting
+  another organisation's owner and opening the link was enough to sign in as
+  them everywhere. An invitation now sets a password only for an account nobody
+  has claimed; for any other it asks for the current one.
+- **A witness could be made to sign two histories.** It compared a checkpoint's
+  size with the last it had signed without checking it was a number, and `"5"`
+  is neither equal to 5 nor less than it. Malformed checkpoints are refused
+  before anything reads them, and a checkpoint must name the log its bundle is
+  labelled with, in all three verifiers.
+- **Tool calls could go round the policy.** A `tools/call` with no `id`, in a
+  batch, or in a line the proxy could not parse but the server might, was passed
+  on unchecked. The first two are refused and recorded; the last is not passed on.
+- **A negative amount gave a budget room**, so a refund of -1000 allowed another
+  1000. Amounts now count by size.
+- **The body of a private key could stay in a signed preview.** Only its first
+  line was masked. Whole blocks are now, along with credentials in URLs and about
+  a dozen more token formats, and secrets used as object keys.
+- **A slow pattern could outlast the check.** The argument is the agent's to
+  write; padded far enough, a hook was timed out and the call ran. A pattern gets
+  one second per argument, and a rule that stops calls counts that as a match.
+- A key pinned to one log could list its organisation's others, and their
+  approvals.
+- Two logs could be registered under one key id with different keys.
+- An empty bundle put in a log's place met a pinned log key, there being no
+  signature on it to be wrong. A bundle with nothing signed now fails a pin, in
+  all three verifiers and the `verify` action.
+- A witness's answer is verified before it is stored, and so is every signature
+  from an external signer.
+- The terminal approval prompt shows all of a call's arguments, or says how much
+  it hides.
+- `vouchwell-hub bootstrap` printed the admin password even when the operator
+  had set it, into whatever keeps a container's output. It prints only one it made.
+
+### Fixed
+
+- **Every escalation was denied with the key `vouchwell-hub bootstrap` makes.**
+  Polling for the decision needed a scope agents are told not to have. An agent
+  can now follow the escalations it raised itself.
+- **A crash or full disk halfway through a write made a log unreadable for good.**
+  The half line is moved to `entries.jsonl.torn` and the log carries on; `vw
+  verify` reports it. Files rewritten whole are replaced in one step.
+- **Python agents could fork a log** shared with `vw proxy` or a coding agent's
+  hooks, because they did not take the writer's lock. They do now.
+- **`vw shred --before <date> --principal <name>` ignored the principal** and
+  destroyed everyone's. Every selector given must now hold.
+- **`vw check --witneses 2` said Verified**, the misspelled requirement dropped.
+- `vw proxy` printed a policy note on stdout, which belongs to the protocol;
+  crashed on a command that does not exist or a failed write; and could outlive
+  its server.
+- A hub that was down when the proxy started was never tried again. A receipt too
+  large to send with others no longer blocks the rest, and one failed poll no
+  longer denies an escalation.
+- `VOUCHWELL_BACKUP_KEEP=abc` deleted every backup. A numeric setting that is not
+  a number now stops the hub at startup.
+- Automatic checkpoints were counted across the hub, so a quiet log might never
+  get one. They are counted per log, and taken on a clock too.
+- Retention missed receipts dated in the future, and approval requests, which
+  hold the same arguments.
+- Verifying a long log stopped the hub answering anything else meanwhile.
+- `vw hook install` run twice, or switched to `--monitor`, left two hooks.
+- `vw push` and `vw remote-verify` ignored the config file's log; `vw witness
+  keygen` could overwrite a key.
+- The dashboard ran off the side of a phone, could not be used by keyboard, and
+  verified the whole log every four seconds for each open tab.
+
+### Added
+
+- **Members can be removed**, with `DELETE /v1/members/:id` or in the console,
+  which can now invite too. The last owner cannot be removed or demoted.
+- **`VOUCHWELL_CHECKPOINT_MINUTES`** (60): how often a hub checkpoints every log
+  that has grown.
+- **`previews: 'none'`** (or `'params'`) on `Recorder`, in JavaScript and Python,
+  for logs that will hold personal data: receipts keep commitments only.
+- **Pinning the log's own key** on the website, and `trusted_log_keys` in Python.
+- `matches` and `contains` in a policy read lists as well as text.
+- `metrics` in the config covers MCP tools a coding agent calls through hooks.
+- `vw keys --json`, in the form `verify`'s `log-keys` reads.
+- `VOUCHWELL_HUB_TOKEN`, for machines where `vw login` does not suit.
+- A new log's folder has a `.gitignore` for its signing key and salts.
+
+### Changed
+
+- `vw proxy` keeps the hub's policy beside the log, and enforces that copy when
+  the hub cannot be reached at the next start.
+- A call and its outcome are recorded separately, so a result that cannot be
+  recorded no longer looks like a call that failed.
+- The `coding-agent` template looks at every argument a tool takes a file under.
+- Consistency proofs come from hashes the tree already holds: 100 over a log of
+  20,000 took three seconds and take about a millisecond.
+
 ## 0.8.5 — 2026-11-18
 
 Opening a log beside a process writing to it no longer calls the log corrupt.

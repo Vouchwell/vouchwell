@@ -112,6 +112,10 @@ export function commandSigner(opts) {
           }
         });
 
+        // A command that exits without reading its input closes the pipe under
+        // this write. Unhandled, that error ended the hub; the exit code above
+        // is what says how the command did.
+        child.stdin.on('error', () => {});
         child.stdin.end(digest);
       });
     },
@@ -196,6 +200,30 @@ export function normalizeSignature(text) {
 }
 
 /**
+ * A signer whose every signature is checked before anyone sees it.
+ *
+ * The boot-time self-test catches a signer wired up wrong. This catches one
+ * that goes wrong later (a rotated KMS key, a proxy answering for the real
+ * service): the first checkpoint stored at a size is the one kept, so a bad
+ * signature there would stay bad for good.
+ *
+ * @param {Signer} signer
+ * @returns {Signer}
+ */
+function checked(signer) {
+  return {
+    ...signer,
+    async sign(digest) {
+      const sig = await signer.sign(digest);
+      if (!verify(signer.publicKey, digest, sig)) {
+        throw new Error(`the ${signer.kind} signer returned a signature that does not verify against ${signer.kid}`);
+      }
+      return sig;
+    },
+  };
+}
+
+/**
  * A signer that refuses to sign.
  *
  * Configuring an external signer whose public key is unknown is a
@@ -272,7 +300,12 @@ export function signerFor(store, role, env = process.env) {
       // Only the local backend ever writes key material, and only it can
       // create a key on demand.
       const row = store.activeServerKey(role);
-      if (row) return localSigner(row.private_pem);
+      if (row?.private_pem) return localSigner(row.private_pem);
+      // The active key is an external one's public half: this deployment was
+      // on a KMS and is back on local keys. Its own earlier key is still here,
+      // and using it again keeps every witness binding made to it.
+      const earlier = store.reviveLocalKey(role);
+      if (earlier) return localSigner(earlier.private_pem);
       const { identity, privateKeyPem } = generateIdentity();
       store.recordServerKey({
         kid: identity.kid,
@@ -294,7 +327,7 @@ export function signerFor(store, role, env = process.env) {
       const args = (env[`VOUCHWELL_${upper}_SIGNER_ARGS`] ?? env.VOUCHWELL_SIGNER_ARGS ?? '')
         .split(' ')
         .filter(Boolean);
-      const signer = commandSigner({ command, args, publicKey });
+      const signer = checked(commandSigner({ command, args, publicKey }));
       // Record the public half so verifiers and bundles can find it. The
       // private half is, by construction, not ours to store.
       store.recordServerKey({ kid: signer.kid, role, publicKey: signer.publicKey, privatePem: null });
@@ -310,11 +343,11 @@ export function signerFor(store, role, env = process.env) {
         );
       }
       const token = env[`VOUCHWELL_${upper}_SIGNER_TOKEN`] ?? env.VOUCHWELL_SIGNER_TOKEN;
-      const signer = httpSigner({
+      const signer = checked(httpSigner({
         url,
         publicKey,
         headers: token ? { authorization: `Bearer ${token}` } : undefined,
-      });
+      }));
       store.recordServerKey({ kid: signer.kid, role, publicKey: signer.publicKey, privatePem: null });
       return signer;
     }

@@ -7,9 +7,11 @@ import { McpProxy, auditPolicyMetrics } from '@vouchwell/proxy';
 import { cmdPolicyTest } from './policy-test.js';
 import { cmdReport } from './report.js';
 import { cmdPolicyTemplates, cmdPolicyTemplate, templatePolicyText } from './policy-templates.js';
-import { RemoteSink, hubApprover, fetchPolicy } from '@vouchwell/proxy/remote';
+import { RemoteSink, hubApprover } from '@vouchwell/proxy/remote';
 import { approverFrom } from '@vouchwell/proxy/approve';
-import { c, plain, out, err, ok, bad, warn, info, heading, kv, table, outcomeBadge, parseArgs } from './ui.js';
+import { c, plain, out, err, ok, bad, warn, info, heading, kv, table, outcomeBadge } from './ui.js';
+import { parseArgs, checkFlags, dateFlag, wholeFlag, UsageError } from './flags.js';
+import { hubPolicy } from './hub-policy.js';
 import { witnessKeysFrom, logKeysFrom } from './witness-keys.js';
 import { LOG_DIR, CONFIG_FILE, POLICY_FILE } from './legacy-paths.js';
 import { cmdWitnesses, cmdStreams } from './hub-integrations.js';
@@ -63,9 +65,9 @@ function loadPolicy(config, args) {
     // No policy is a real choice — record everything, block nothing — but it
     // should be a visible one rather than a silent default.
     const note = `no policy file at ${path.relative(process.cwd(), file)}; recording without enforcement`;
-    // A hook's stdout is its answer to Claude Code, read as JSON: notes go to stderr.
-    if (args._?.[0] === 'hook') err(`vouchwell hook: ${note}`);
-    else warn(note);
+    // Stdout belongs to someone else in both commands that load a policy: a
+    // hook's is its answer to Claude Code, and the proxy's is the MCP channel.
+    err(`vouchwell${args._?.[0] === 'hook' ? ' hook' : ''}: ${note}`);
     return new Policy({ version: 1, name: 'permissive', rules: [] });
   }
   return Policy.parse(fs.readFileSync(file, 'utf8'));
@@ -137,10 +139,11 @@ const starterConfig = (log) => ({
  *
  * @param {string} file
  * @param {string} text
+ * @param {number} [mode]
  */
-function writeIfAbsent(file, text) {
+function writeIfAbsent(file, text, mode) {
   try {
-    fs.writeFileSync(file, text, { flag: 'wx' });
+    fs.writeFileSync(file, text, { flag: 'wx', mode });
     return true;
   } catch (err) {
     if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'EEXIST') throw err;
@@ -217,7 +220,7 @@ function cmdInit(args) {
   out('');
   out(`  Next: wrap an MCP server so every call it makes gets a receipt.`);
   out('');
-  out(c.cyan('    vw proxy --namespace crm -- npx -y @acme/mcp-crm'));
+  out(c.cyan('    vw proxy --namespace files -- npx -y @modelcontextprotocol/server-filesystem .'));
   out('');
   return 0;
 }
@@ -225,8 +228,8 @@ function cmdInit(args) {
 /** @param {any} args */
 async function cmdProxy(args) {
   if (args.rest.length === 0) {
-    bad('nothing to wrap. Put the MCP server command after `--`:');
-    out(c.cyan('  vw proxy --namespace crm -- npx -y @acme/mcp-crm'));
+    err(`${c.red('✗')} nothing to wrap. Put the MCP server command after \`--\`:`);
+    err(c.cyan('  vw proxy --namespace files -- npx -y @modelcontextprotocol/server-filesystem .'));
     return 2;
   }
   const { dir, config } = loadConfig(args);
@@ -236,23 +239,35 @@ async function cmdProxy(args) {
   // inbox and receives a copy of every receipt. The local log stays
   // authoritative throughout: if the hub is unreachable the agent keeps
   // running and keeps recording, and the backlog ships when it returns.
-  const remoteName = args.remote ?? (args['no-remote'] ? null : 'default');
-  const remote = remoteName && loadRemotes()[remoteName] ? resolveRemote({ remote: remoteName }) : null;
+  // One asked for by name has to be there: carrying on without it would run
+  // the agent outside the organisation's policy over a typo.
+  const remote = args['no-remote'] ? null
+    : args.remote || loadRemotes().default ? resolveRemote({ remote: args.remote }) : null;
   const logSlug = args.name ?? remote?.log ?? config.remoteLog ?? log.logId;
 
   let policy = null;
   if (remote && !args.policy) {
     const slug = args['policy-name'] ?? config.policyName ?? 'default';
-    try {
-      const active = await fetchPolicy({ url: remote.url, token: remote.token, slug });
-      if (active) {
-        policy = new Policy(active.policy);
-        err(c.grey(`vouchwell: policy ${slug} v${active.version} (${active.hash.slice(0, 8)}) from ${remote.url}`));
+    const found = await hubPolicy({ url: remote.url, token: remote.token, slug, dir });
+    if (found.problem) {
+      err(c.yellow(`vouchwell: could not use the hub's policy (${found.problem})`));
+      const local = path.resolve(config.policy ?? POLICY_FILE());
+      if (!found.policy && !fs.existsSync(local)) {
+        // No policy at all would quietly turn enforcement off because a
+        // network call failed.
+        err(c.red(
+          'vouchwell: refusing to start. There is no copy of it from an earlier session, and no local policy file. ' +
+            'Name one with --policy, or run without the hub with --no-remote.',
+        ));
+        return 1;
       }
-    } catch (e) {
-      // Falling back to the local policy is right; falling back to *no* policy
-      // would quietly turn enforcement off because a network call failed.
-      err(c.yellow(`vouchwell: could not fetch policy from the hub (${e.message}); using the local file`));
+      err(c.yellow(found.policy
+        ? `vouchwell: using the copy fetched ${found.fetchedAt}`
+        : `vouchwell: using the local file, ${path.relative(process.cwd(), local)}`));
+    }
+    if (found.policy) {
+      policy = found.policy;
+      err(c.grey(`vouchwell: policy ${slug} v${found.version} (${policy.hash.slice(0, 8)}) from ${remote.url}`));
     }
   }
   if (!policy) policy = loadPolicy(config, args);
@@ -288,7 +303,10 @@ async function cmdProxy(args) {
       localLog: log,
       onLog: (level, msg) => err(level === 'error' ? c.red(`vouchwell: ${msg}`) : c.grey(`vouchwell: ${msg}`)),
     });
-    if (await sink.connect()) sink.start();
+    // Started either way: a hub that is down now is tried again until it is
+    // not. Only a refusal ends it, and `connect` has said so.
+    await sink.connect();
+    if (!sink.fatal) sink.start();
   }
 
   const proxy = new McpProxy({
@@ -334,7 +352,7 @@ async function cmdProxy(args) {
     err(`${c.red('blocked')} ${plain(target)} — ${plain(decision.reason)}`);
   });
   proxy.on('monitored', ({ target, wouldBe, reason }) => {
-    err(`${c.yellow(`would ${wouldBe}`)} ${target} — ${reason}`);
+    err(`${c.yellow(`would ${wouldBe}`)} ${plain(target)} — ${plain(reason)}`);
   });
 
   const finish = () => {
@@ -431,9 +449,15 @@ function cmdVerify(args) {
   out('');
   for (const i of res.issues) {
     const where = i.seq !== undefined ? c.grey(`entry ${i.seq}`) : c.grey('log');
-    out(`  ${c.red(i.kind.padEnd(10))} ${where}  ${i.message}`);
+    out(`  ${c.red(i.kind.padEnd(10))} ${where}  ${plain(i.message)}`);
   }
   out('');
+  if (log.torn && res.issues.length === 1) {
+    // The one finding with an innocent cause, which the message gives.
+    warn('Every receipt before that line verifies.');
+    out('');
+    return 1;
+  }
   warn('This log has been altered since it was written. Treat it as evidence of tampering,');
   warn('not as a corrupted file to repair.');
   out('');
@@ -472,7 +496,7 @@ function reportUnfinished(entries) {
   table(
     ['#', 'when', 'tool', 'principal', 'session', 'why'],
     all.slice(0, 20).map((u) => [
-      c.grey(String(u.seq)), u.ts, u.target, c.grey(u.principal), c.grey(u.session), c.yellow(u.why),
+      c.grey(String(u.seq)), plain(u.ts), plain(u.target), c.grey(plain(u.principal)), c.grey(plain(u.session)), c.yellow(u.why),
     ]),
   );
   if (all.length > 20) out(c.grey(`  …and ${all.length - 20} more: vw log --unfinished`));
@@ -486,7 +510,7 @@ function reportUnfinished(entries) {
 function cmdLog(args) {
   const { dir } = loadConfig(args);
   const log = ProofLog.open(dir, { readOnly: true });
-  const limit = Number(args.tail ?? args.n ?? 20);
+  const limit = wholeFlag(args, 'tail', 1) ?? wholeFlag(args, 'n', 1) ?? 20;
   let entries = log.entries;
 
   if (args.target) entries = entries.filter((r) => r.action.target.includes(args.target));
@@ -514,11 +538,13 @@ function cmdLog(args) {
     return 0;
   }
 
+  // A time alone says when only while everything shown is from one day.
+  const oneDay = new Set([...shown.map((r) => r.ts.slice(0, 10)), new Date().toISOString().slice(0, 10)]).size === 1;
   table(
-    ['#', 'when', 'outcome', 'tool', 'principal', 'detail'],
+    ['#', oneDay ? 'when' : 'when (UTC)', 'outcome', 'tool', 'principal', 'detail'],
     shown.map((r) => [
       c.grey(String(r.seq)),
-      r.ts.slice(11, 19),
+      plain(oneDay ? r.ts.slice(11, 19) : r.ts.slice(0, 19).replace('T', ' ')),
       r.decision.wouldBe ? c.yellow(`would ${r.decision.wouldBe}`) : outcomeBadge(r.decision.outcome),
       plain(r.action.target),
       c.grey(plain(r.actor.principal)),
@@ -530,7 +556,7 @@ function cmdLog(args) {
               // and sent, written before the reply could exist.
               : 'committed, awaiting result',
           )
-        : c.yellow(plain(r.decision.reason.slice(0, 60))),
+        : c.yellow(plain(String(r.decision.reason ?? '').slice(0, 60))),
     ]),
   );
   out('');
@@ -545,10 +571,8 @@ function cmdExport(args) {
 
   /** @type {((r: any) => boolean)|undefined} */
   let filter;
-  if (args.since) {
-    const since = new Date(args.since).toISOString();
-    filter = (r) => r.ts >= since;
-  }
+  const since = dateFlag(args, 'since');
+  if (since) filter = (r) => r.ts >= since;
   if (args.session) {
     const prev = filter;
     filter = (r) => r.actor.session === args.session && (!prev || prev(r));
@@ -632,8 +656,14 @@ function cmdCheck(args) {
   // Everything here comes from the bundle, which is the untrusted input this
   // command exists for: escape sequences in it must not reach the terminal,
   // where they could paint a verdict over the real one.
+  // The label on a bundle is not signed. The name in its receipts is, and on
+  // a bundle from a hub the two differ honestly: shown, so a reader knows
+  // which one to compare with what they were told.
+  const signedAs = [...new Set((bundle.entries ?? []).map((/** @type {any} */ e) => e?.receipt?.log).filter((l) => typeof l === 'string'))];
   heading(`Bundle · ${plain(bundle.log)}`);
   kv([
+    ...(signedAs.length && (signedAs.length > 1 || signedAs[0] !== bundle.log)
+      ? [/** @type {[string, string]} */ (['signed as', signedAs.slice(0, 3).map(plain).join(', ')])] : []),
     ['exported', plain(bundle.exported ?? '—')],
     ['entries', `${res.checked}${bundle.partial ? ` (a subset of ${plain(bundle.treeSize)})` : ''}`],
     ['root', plain(bundle.root)],
@@ -760,34 +790,40 @@ function reportClockWarnings(warnings) {
 
 /** @param {any} args */
 function cmdShred(args) {
-  const { dir } = loadConfig(args);
-  const log = ProofLog.open(dir);
-
-  /** @type {((r: any) => boolean)|null} */
-  let predicate = null;
-  /** @type {string} */
-  let described = '';
-
-  if (args.before) {
-    const cutoff = new Date(args.before).toISOString();
-    predicate = (r) => r.ts < cutoff;
-    described = `recorded before ${cutoff}`;
-  } else if (args.principal) {
-    predicate = (r) => r.actor.principal === args.principal;
-    described = `acting for ${args.principal}`;
-  } else if (args.session) {
-    predicate = (r) => r.actor.session === args.session;
-    described = `from session ${args.session}`;
-  } else if (args.seq !== undefined) {
-    const seq = Number(args.seq);
-    predicate = (r) => r.seq === seq;
-    described = `entry ${seq}`;
+  // Everything given has to hold. Only the first used to count, so
+  // `--before 2026-01-01 --principal jo@…` destroyed everyone's.
+  /** @type {((r: any) => boolean)[]} */
+  const tests = [];
+  /** @type {string[]} */
+  const words = [];
+  const cutoff = dateFlag(args, 'before');
+  if (cutoff) {
+    tests.push((r) => r.ts < cutoff);
+    words.push(`recorded before ${cutoff}`);
+  }
+  if (args.principal !== undefined) {
+    tests.push((r) => r.actor.principal === args.principal);
+    words.push(`acting for ${args.principal}`);
+  }
+  if (args.session !== undefined) {
+    tests.push((r) => r.actor.session === args.session);
+    words.push(`from session ${args.session}`);
+  }
+  const seq = wholeFlag(args, 'seq', 0);
+  if (seq !== undefined) {
+    tests.push((r) => r.seq === seq);
+    words.push(`numbered ${seq}`);
   }
 
-  if (!predicate) {
-    bad('specify what to shred: --before <date>, --principal <id>, --session <id>, or --seq <n>');
+  if (tests.length === 0) {
+    bad('specify what to shred: --before <date>, --principal <id>, --session <id>, or --seq <n>; together, all must hold');
     return 2;
   }
+  const predicate = (/** @type {any} */ r) => tests.every((test) => test(r));
+  const described = words.join(', ');
+
+  const { dir } = loadConfig(args);
+  const log = ProofLog.open(dir);
 
   const matching = log.entries.filter(predicate);
   if (matching.length === 0) {
@@ -823,6 +859,11 @@ function cmdShred(args) {
 function cmdKeys(args) {
   const { dir } = loadConfig(args);
   const log = ProofLog.open(dir, { readOnly: true });
+  if (args.json) {
+    // Only this log's own: the form `vw check --log-keys` and the verify action read.
+    out(JSON.stringify({ [log.config.kid]: log.keyring[log.config.kid] }, null, 2));
+    return 0;
+  }
   heading(`Keys · ${log.logId}`);
   for (const [kid, pub] of Object.entries(log.keyring)) {
     const role = kid === log.config.kid ? c.green('this log') : c.grey('trusted');
@@ -842,7 +883,13 @@ function cmdWitness(args) {
   if (args._[1] === 'keygen') {
     const { identity, privateKeyPem } = generateIdentity();
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'key.pem'), privateKeyPem, { mode: 0o600 });
+    if (!writeIfAbsent(path.join(dir, 'key.pem'), privateKeyPem, 0o600)) {
+      // Everything it ever signed is checked against the key published for
+      // it. Replacing the private half would end that identity.
+      bad(`there is already a witness key at ${path.join(dir, 'key.pem')}; it was left as it is`);
+      info(`make another somewhere else with ${c.cyan('vw witness keygen --out <dir>')}`);
+      return 1;
+    }
     fs.writeFileSync(
       path.join(dir, 'public.json'),
       JSON.stringify({ kid: identity.kid, publicKey: identity.publicKey }, null, 2) + '\n',
@@ -927,7 +974,7 @@ function cmdStats(args) {
 
   if (Object.keys(spend).length) {
     heading('Committed spend');
-    kv(Object.entries(spend).map(([k, v]) => [k, v.toFixed(2)]));
+    kv(Object.entries(spend).map(([k, v]) => [plain(k), v.toFixed(2)]));
   }
 
   if (Object.keys(wouldBlock).length) {
@@ -938,7 +985,7 @@ function cmdStats(args) {
   const top = Object.entries(byTool).sort((a, b) => b[1] - a[1]).slice(0, 10);
   if (top.length) {
     heading('Busiest tools');
-    kv(top.map(([t, n]) => [t, String(n)]));
+    kv(top.map(([t, n]) => [plain(t), String(n)]));
   }
   out('');
   return 0;
@@ -948,7 +995,7 @@ function cmdStats(args) {
 async function cmdDash(args) {
   const { dir } = loadConfig(args);
   const { serve } = await import('@vouchwell/dashboard');
-  const port = Number(args.port ?? 7788);
+  const port = wholeFlag(args, 'port', 0) ?? 7788;
   const url = await serve({ dir, port });
   heading('Vouchwell dashboard');
   kv([['url', c.cyan(url)], ['log', path.relative(process.cwd(), dir) || '.']]);
@@ -1004,10 +1051,10 @@ function cmdHelp() {
   out(`    ${c.cyan('vw streams list|add|test')}       receipts and audit events to Splunk, Datadog, OTel, a webhook (admin key)`);
   out('');
   out(`  ${c.bold('Govern')}`);
-  out(`    ${c.cyan('vw keys')}                        public keys to publish for verifiers`);
+  out(`    ${c.cyan('vw keys')}                        public keys to publish for verifiers  ${c.grey('[--json]')}`);
   out(`    ${c.cyan('vw witness keygen')}              create an independent witness identity`);
   out(`    ${c.cyan('vw trust <kid> <pubkey>')}        trust a witness or another signer`);
-  out(`    ${c.cyan('vw shred --before <date>')}       destroy payload commitments, keep the audit trail`);
+  out(`    ${c.cyan('vw shred --before <date>')}       destroy payload commitments, keep the audit trail  ${c.grey('[--principal --session --seq --yes]')}`);
   out('');
   return 0;
 }
@@ -1020,8 +1067,8 @@ const COMMANDS = {
   demo: async () => (await import('./demo.js')).runDemo(),
   init: cmdInit,
   remote: cmdRemote,
-  push: cmdPush,
-  'remote-verify': cmdRemoteVerify,
+  push: (/** @type {any} */ args) => cmdPush(args, loadConfig(args)),
+  'remote-verify': (/** @type {any} */ args) => cmdRemoteVerify(args, loadConfig(args)),
   // `test` replays the local log and templates are built in, so neither
   // needs a hub; the rest talk to one.
   policy: (/** @type {any} */ args) =>
@@ -1053,10 +1100,21 @@ const COMMANDS = {
   help: cmdHelp,
 };
 
+/** @param {unknown} e */
+function usage(e) {
+  err(`${c.red('✗')} ${/** @type {Error} */ (e).message}`);
+  return 2;
+}
+
 async function main() {
   // PROOFWIRE_* settings from before the rename keep working.
   adoptLegacyEnv();
-  const args = parseArgs(process.argv.slice(2));
+  let args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (e) {
+    return usage(e);
+  }
   const name = args._[0];
 
   if (args.version || args.v) {
@@ -1065,7 +1123,7 @@ async function main() {
   }
   if (!name || args.help || args.h) return cmdHelp();
 
-  const command = COMMANDS[name];
+  const command = Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : undefined;
   if (!command) {
     bad(`unknown command "${name}"`);
     out(`  try ${c.cyan('vw help')}`);
@@ -1073,9 +1131,13 @@ async function main() {
   }
 
   try {
+    checkFlags(args);
     return await command(args);
   } catch (e) {
-    bad(/** @type {Error} */ (e).message);
+    if (e instanceof UsageError) return usage(e);
+    // A proxy's and a hook's stdout carry a protocol, whatever went wrong.
+    if (name === 'proxy' || name === 'hook' || name === 'mcp') err(`vouchwell: ${/** @type {Error} */ (e).message}`);
+    else bad(/** @type {Error} */ (e).message);
     if (process.env.VOUCHWELL_DEBUG) err(String(/** @type {Error} */ (e).stack));
     return 1;
   }

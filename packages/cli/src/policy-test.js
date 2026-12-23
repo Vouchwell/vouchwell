@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ProofLog, Policy, History } from '@vouchwell/core';
-import { c, out, bad, warn, heading, kv, table } from './ui.js';
+import { c, plain, out, bad, warn, heading, kv, table } from './ui.js';
 import { POLICY_FILE } from './legacy-paths.js';
 
 /**
@@ -194,11 +194,11 @@ export function cmdPolicyTest(args, where) {
       shown.map((x) => [
         c.grey(String(x.seq)),
         x.ts.slice(0, 19).replace('T', ' '),
-        x.target + (x.approximate ? c.grey(' ≈') : ''),
+        plain(x.target) + (x.approximate ? c.grey(' ≈') : ''),
         paint(x.before),
         paint(x.after),
         x.rules.join(', ') || c.grey('—'),
-        (x.reason ?? '').slice(0, 60),
+        plain((x.reason ?? '').slice(0, 60)),
       ]),
     );
   }

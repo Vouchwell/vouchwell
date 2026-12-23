@@ -342,6 +342,22 @@ async function checkReceipt(receipt, keyring) {
   }
   const issues = [];
   if (receipt.v !== 1) issues.push({ seq, kind: 'format', message: `unsupported receipt version ${receipt.v}` });
+  for (const [path, value] of [
+    ['ts', receipt.ts],
+    ['actor.principal', receipt.actor?.principal],
+    ['actor.agent', receipt.actor?.agent],
+    ['actor.session', receipt.actor?.session],
+    ['action.kind', receipt.action?.kind],
+    ['action.target', receipt.action?.target],
+    ['decision.outcome', receipt.decision?.outcome],
+  ]) {
+    if (typeof value !== 'string' || value === '') {
+      issues.push({ seq, kind: 'format', message: `${path} is required and must be a non-empty string` });
+    }
+  }
+  if (!['atomic', 'intent', 'outcome'].includes(receipt.phase)) {
+    issues.push({ seq, kind: 'format', message: `phase must be one of atomic, intent, outcome; got ${JSON.stringify(receipt.phase)}` });
+  }
 
   const attest = receipt.attest;
   if (!attest || attest.alg !== 'ed25519' || typeof attest.sig !== 'string') {
@@ -410,6 +426,24 @@ async function verifyChain(receipts, keyring) {
 }
 
 /**
+ * What is wrong with the shape of a checkpoint's body, or null. A signature
+ * says who wrote it, not that its size is a number.
+ *
+ * @param {any} b
+ * @returns {string | null}
+ */
+function bodyProblem(b) {
+  if (typeof b !== 'object' || Array.isArray(b)) return 'body must be an object';
+  if (typeof b.log !== 'string' || b.log === '') return 'log must be a non-empty string';
+  if (!Number.isSafeInteger(b.size) || b.size < 0) return 'size must be a whole number, zero or more';
+  for (const field of ['root', 'head']) {
+    if (typeof b[field] !== 'string' || !/^[0-9a-f]{64}$/.test(b[field])) return `${field} must be 64 lowercase hex characters`;
+  }
+  if (typeof b.ts !== 'string' || b.ts === '') return 'ts must be a non-empty string';
+  return null;
+}
+
+/**
  * Check a checkpoint's signatures. Witnesses count only when pinned: the bundle's
  * keyring is supplied by the party under suspicion, so it cannot vouch for them.
  * See the same function in @vouchwell/core for the reasoning.
@@ -427,6 +461,8 @@ async function verifyCheckpoint(checkpoint, keyring, { minWitnesses = 0, trusted
     return { ok: false, issues: ['malformed checkpoint'], witnesses, pinned };
   }
   if (checkpoint.body.v !== 1) issues.push(`unsupported checkpoint version ${checkpoint.body.v}`);
+  const malformed = bodyProblem(checkpoint.body);
+  if (malformed) issues.push(`malformed checkpoint: ${malformed}`);
 
   const digest = await sha256(Uint8Array.of(CHECKPOINT), bytesOf(checkpoint.body));
   let hasLogSig = false;
@@ -480,7 +516,8 @@ async function verifyCheckpoint(checkpoint, keyring, { minWitnesses = 0, trusted
  * a root obtained from somewhere else (`expectRoot`) and by requiring witnesses.
  *
  * @param {any} bundle
- * @param {{ expectRoot?: string, minWitnesses?: number, trustedWitnesses?: Record<string, string> }} [opts]
+ * @param {{ expectRoot?: string, minWitnesses?: number, trustedWitnesses?: Record<string, string>,
+ *   trustedLogKeys?: Record<string, string> }} [opts]
  * @returns {Promise<{ ok: boolean, issues: string[], warnings: string[], checked: number,
  *   summary: object|null, badSeqs: Set<number> }>}
  */
@@ -498,6 +535,33 @@ async function verifyBundleUnchecked(bundle, opts = {}) {
     return { ok: false, issues: ['not a Vouchwell v1 bundle'], ...empty };
   }
   const keyring = bundle.keyring ?? {};
+
+  // The log's own key, brought by whoever is checking. Compared by public key:
+  // a key id is only a name for one.
+  if (opts.trustedLogKeys !== undefined) {
+    const pinned = new Set(
+      Object.values(opts.trustedLogKeys && typeof opts.trustedLogKeys === 'object' ? opts.trustedLogKeys : {})
+        .filter((k) => typeof k === 'string' && k),
+    );
+    if (pinned.size === 0) return { ok: false, issues: ['trustedLogKeys was given but names no key'], ...empty };
+    const signers = new Set();
+    for (const e of Array.isArray(bundle.entries) ? bundle.entries : []) {
+      if (typeof e?.receipt?.attest?.kid === 'string') signers.add(e.receipt.attest.kid);
+    }
+    for (const cp of Array.isArray(bundle.checkpoints) ? bundle.checkpoints : []) {
+      for (const sig of Array.isArray(cp?.sigs) ? cp.sigs : []) {
+        if (sig?.role === 'log' && typeof sig.kid === 'string') signers.add(sig.kid);
+      }
+    }
+    // An empty bundle in place of a log must not meet a pin by default.
+    if (signers.size === 0) issues.push('nothing in this bundle is signed by the log, so nothing shows whose history it is');
+    for (const kid of [...signers].sort()) {
+      if (!has(keyring, kid) || !pinned.has(keyring[kid])) {
+        issues.push(`signed with key ${kid}, which is not a log key you pinned — this may be someone else's history`);
+      }
+    }
+  }
+
   let root;
   try {
     root = unhex(bundle.root);
@@ -539,6 +603,12 @@ async function verifyBundleUnchecked(bundle, opts = {}) {
       res = { ok: false, issues: [String(err.message ?? err)], witnesses: 0, pinned: Boolean(trusted) };
     }
     if (!res.ok) issues.push(`checkpoint at size ${cp?.body?.size}: ${res.issues.join('; ')}`);
+    // The bundle's `log` is a label nobody signed; the checkpoint's is what a
+    // witness signed. One history witnessed under another log's name must not
+    // pass for this one.
+    if (cp?.body && cp.body.log !== bundle.log) {
+      issues.push(`checkpoint at size ${cp.body.size} is for log "${cp.body.log}", not "${bundle.log}" as this bundle is labelled`);
+    }
     checkpoints.push({ size: cp?.body?.size, witnesses: res.witnesses, pinned: res.pinned, ok: res.ok });
     checkpointResults.push({ cp, ok: res.ok });
   }
@@ -753,7 +823,7 @@ async function anchorCheckpoints({ bundle, root, treeSize, prefixRoots, checkpoi
  * "could not check, so carry on".
  *
  * @param {any} bundle
- * @param {{ expectRoot?: string, minWitnesses?: number }} [opts]
+ * @param {Parameters<typeof verifyBundleUnchecked>[1]} [opts]
  */
 export async function verifyBundle(bundle, opts = {}) {
   try {

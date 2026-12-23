@@ -464,6 +464,15 @@ const MIGRATIONS = [
       );
     `,
   },
+  {
+    id: '014_retention_by_arrival',
+    sql: `
+      -- Retention also goes by when a receipt arrived: its own timestamp is
+      -- written by the agent, and one in the future was never old enough.
+      CREATE INDEX idx_receipts_arrived ON receipts(org_id, received_at) WHERE pruned_at IS NULL;
+      CREATE INDEX idx_approvals_age ON approvals(org_id, requested_at);
+    `,
+  },
 ];
 
 /**

@@ -74,6 +74,10 @@ export class PolicyDenied extends Error {
  * @property {(target: string, params: unknown) => Record<string, number>} [metrics]
  *   The clear-text numbers budgets aggregate over, e.g. `{ amount_usd: 45 }`.
  * @property {boolean} [monitor]  Decide and record, but never block.
+ * @property {'all' | 'params' | 'none'} [previews]  Which redacted copies receipts
+ *   carry beside their commitments; `all` unless set. One is signed into the
+ *   receipt, so shredding cannot take it out again: for arguments that hold
+ *   personal data the redactor does not know (names, addresses), use `none`.
  */
 
 export class Recorder {
@@ -85,6 +89,11 @@ export class Recorder {
         throw new TypeError(`Recorder needs ${field}, a non-empty string`);
       }
     }
+    const previews = opts.previews ?? 'all';
+    if (!['all', 'params', 'none'].includes(previews)) {
+      throw new TypeError(`previews must be all, params or none; got ${JSON.stringify(previews)}`);
+    }
+    this.previews = { params: previews !== 'none', result: previews === 'all' };
     this.log = opts.log;
     this.policy = opts.policy ?? null;
     this.approver = opts.approver ?? null;
@@ -190,22 +199,36 @@ export class Recorder {
     const startedAt = Date.now();
     this.pending.set(id, { target, params: args, decision, intent, startedAt });
 
+    /** @type {{ ok: true, value: any } | { ok: false, err: any }} */
+    let ended;
     try {
-      const value = await fn();
-      this._outcome(this.pending.get(id), { status: 'ok', latencyMs: Date.now() - startedAt, payload: jsonable(value) });
-      return value;
+      ended = { ok: true, value: await fn() };
     } catch (err) {
-      const e = /** @type {any} */ (err);
-      this._outcome(this.pending.get(id), {
-        status: 'error',
-        code: String(e?.code ?? e?.name ?? 'Error'),
-        latencyMs: Date.now() - startedAt,
-        payload: { error: String(e?.message ?? e).slice(0, 2000) },
-      });
-      throw err;
+      ended = { ok: false, err };
+    }
+
+    // Recorded apart from the call. In one `try`, a full disk while recording
+    // a refund that went through was caught as the refund failing: recorded
+    // as an error if it could be, and thrown to a caller who would retry it.
+    const latencyMs = Date.now() - startedAt;
+    try {
+      this._outcome(this.pending.get(id), ended.ok
+        ? { status: 'ok', latencyMs, payload: jsonable(ended.value) }
+        : {
+            status: 'error',
+            code: String(ended.err?.code ?? ended.err?.name ?? 'Error'),
+            latencyMs,
+            payload: { error: String(ended.err?.message ?? ended.err).slice(0, 2000) },
+          });
+    } catch (err) {
+      // The call happened, and its intent is on record; `findUnfinished`
+      // reports it. What the caller needs to know is how the call itself went.
+      process.emitWarning(`${target} ran, but its result could not be recorded: ${/** @type {Error} */ (err).message}`, 'VouchwellWarning');
     } finally {
       this.pending.delete(id);
     }
+    if (!ended.ok) throw ended.err;
+    return ended.value;
   }
 
   /**
@@ -267,6 +290,7 @@ export class Recorder {
       result: a.result,
       phase: a.phase ?? 'atomic',
       ref: a.ref,
+      previews: this.previews,
     });
     // The receipt just written, and anything another writer appended before it.
     this._syncHistory();

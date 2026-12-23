@@ -82,6 +82,20 @@ export declare function buildCheckpoint(args: {
     ts?: string;
 }): CheckpointBody;
 /**
+ * What is wrong with the shape of a checkpoint's body, or null when nothing
+ * is: "size must be a whole number", to read after "the checkpoint's".
+ *
+ * A signature says who wrote a body, not that its fields are the types the
+ * code comparing them expects. A size of `"5"` is not less than, equal to or
+ * greater than 5 under strict comparison, so a witness that checked only the
+ * signature let one past every rule it has about sizes. Checked by witnesses
+ * before they sign, and by every verifier.
+ *
+ * @param {unknown} body
+ * @returns {string | null}
+ */
+export declare function checkpointBodyProblem(body: unknown): string | null;
+/**
  * @param {CheckpointBody} body
  * @returns {Buffer}
  */

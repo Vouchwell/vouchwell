@@ -11,9 +11,12 @@
  *
  * Failure handling, in order of how often each actually happens:
  *
- *   network error / 5xx   retry with backoff, keep the queue, keep running
+ *   network error / 5xx   retry with backoff, keep the queue, keep running:
+ *                         registering included, so a hub that was down when
+ *                         the agent started gets the backlog when it is back
  *   sequence_gap          the hub is behind or ahead; resync and replay
- *   429                   honour Retry-After
+ *   413                   send less at once
+ *   429                   honour Retry-After, up to a minute
  *   422 receipt_rejected  a receipt the hub will never accept — stop and shout,
  *                         because silently dropping it defeats the point
  */
@@ -25,6 +28,13 @@
  * @returns {string}
  */
 export declare function trimSlashes(s: string): string;
+/**
+ * How long a `Retry-After` header asks to wait: seconds, or a date.
+ *
+ * @param {string | null} header
+ * @returns {number} Milliseconds, from one second to a minute.
+ */
+export declare function retryAfterMs(header: string | null): number;
 export declare class RemoteSink {
     url: string;
     token: string;
@@ -82,12 +92,33 @@ export declare class RemoteSink {
      */
     connect(): Promise<boolean>;
     /**
+     * Stop shipping for good, and say why. The local log is untouched, and a
+     * person has to do something: a silently detached replica would leave them
+     * believing the hub holds an audit trail it does not.
+     *
+     * @param {string} why
+     * @returns {false}
+     * @private
+     */
+    private _giveUp;
+    /**
+     * The next receipts to send: as many as fit in a batch by count and by
+     * size, and always at least one.
+     *
+     * @returns {import('@vouchwell/core').Receipt[]}
+     * @private
+     */
+    private _nextBatch;
+    /**
      * Push everything the hub has not confirmed. Safe to call concurrently: a
      * second call while one is in flight returns immediately.
      *
+     * @param {{ deadline?: number }} [opts]  Do not wait on a busy hub past this.
      * @returns {Promise<number>} Receipts accepted in this call.
      */
-    flush(): Promise<number>;
+    flush(opts?: {
+        deadline?: number;
+    }): Promise<number>;
     /**
      * A short digest of a batch, so the same receipts always produce the same
      * batch id and a different set never does.
@@ -95,7 +126,10 @@ export declare class RemoteSink {
      * @param {import('@vouchwell/core').Receipt[]} slice
      */
     _salt(slice: import('@vouchwell/core').Receipt[]): string;
-    /** Begin periodic flushing with exponential backoff on failure. */
+    /**
+     * Begin periodic flushing with exponential backoff on failure. A hub that
+     * could not be reached at first is tried again on the same clock.
+     */
     start(): void;
     /**
      * Flush what remains and stop. Called on shutdown, where getting the last
@@ -113,6 +147,12 @@ export declare class RemoteSink {
  * Returns the same shape as the local approvers, and keeps their contract: an
  * escalation that cannot be resolved — hub unreachable, nobody answered before
  * the deadline — is a denial, never a default approval.
+ *
+ * A failed poll is not that. The request is still in the inbox, and someone
+ * may be reading it: giving up on one dropped connection denied the call and
+ * left them approving something that had already been refused. Polling goes on
+ * until the deadline, and the hub is told the deadline, so the request leaves
+ * the inbox when the agent stops waiting for it.
  *
  * @param {object} opts
  * @param {string} opts.url

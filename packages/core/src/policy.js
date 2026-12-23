@@ -1,3 +1,4 @@
+import vm from 'node:vm';
 import { hashObject, hex, RECEIPT_PREFIX } from './hash.js';
 import { hasSecrets, redact } from './redact.js';
 import { regexProblem, wildcardMatch } from './safe-regex.js';
@@ -13,7 +14,8 @@ import { regexProblem, wildcardMatch } from './safe-regex.js';
  * Three deliberate defaults:
  *
  *   - Unknown rule syntax is a load error, not a silently skipped rule. A typo
- *     in a deny rule must never read as "allow".
+ *     in a deny rule must never read as "allow": not in an operator, nor in
+ *     `then`, nor in the name of the field it looks at.
  *   - `escalate` with no approver wired up resolves to `deny`. Failing open on
  *     the high-risk path is the one failure mode worth designing out.
  *   - Rules are evaluated in order and the first terminal decision wins, so a
@@ -24,6 +26,64 @@ import { regexProblem, wildcardMatch } from './safe-regex.js';
 
 const OUTCOMES = new Set(['allow', 'deny', 'escalate']);
 
+/**
+ * How long one pattern may run against one argument. `regexProblem` refuses
+ * patterns that can take exponential time; what is left can still be
+ * quadratic, and the argument is the agent's to write. A shell command of
+ * half a megabyte of "git push git push …" kept the built-in shell rule busy
+ * for longer than a coding agent waits for its hook, and a hook that times
+ * out does not stop the call.
+ */
+const MATCH_BUDGET_MS = 1000;
+/** Shorter arguments than this are matched directly: no pattern that loads is slow on them. */
+const SHORT = 256;
+const matcher = new vm.Script('pattern.test(text)');
+const sandbox = vm.createContext(Object.create(null));
+
+/**
+ * @param {RegExp} pattern
+ * @param {string} text
+ * @returns {boolean | null}  null when it could not be decided in time.
+ */
+function testInTime(pattern, text) {
+  if (text.length <= SHORT) return pattern.test(text);
+  sandbox.pattern = pattern;
+  sandbox.text = text;
+  try {
+    return matcher.runInContext(sandbox, { timeout: MATCH_BUDGET_MS }) === true;
+  } catch (err) {
+    if (/** @type {NodeJS.ErrnoException} */ (err).code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') return null;
+    throw err;
+  } finally {
+    sandbox.text = '';
+  }
+}
+
+/**
+ * Whether `test` holds of an argument that may be text or a list of texts.
+ *
+ * Some tools take a command as `["rm", "-rf", "/"]` rather than one string,
+ * and a rule about commands has to mean the same for both. A rule that stops
+ * something applies if any item matches, or the items joined by spaces do. A
+ * rule that allows something needs every item to: one path under /tmp must
+ * not carry /etc/passwd through with it.
+ *
+ * @param {unknown} value
+ * @param {(text: string) => boolean | null} test  null: could not tell.
+ * @param {boolean} allowing
+ * @returns {boolean}
+ */
+function textMatches(value, test, allowing) {
+  // Undecided is a match for a rule that stops, and not one that allows.
+  const decide = (/** @type {string} */ s) => test(s) ?? !allowing;
+  if (typeof value === 'string') return decide(value);
+  if (!Array.isArray(value) || value.length === 0) return false;
+  if (allowing) return value.every((v) => typeof v === 'string' && decide(v));
+  const texts = value.filter((v) => typeof v === 'string');
+  return texts.some(decide) || (texts.length > 1 && decide(texts.join(' ')));
+}
+
+/** @type {Record<string, (a: any, b: any, allowing: boolean) => boolean>} */
 const OPERATORS = {
   eq: (a, b) => a === b,
   ne: (a, b) => a !== b,
@@ -33,8 +93,8 @@ const OPERATORS = {
   lte: (a, b) => typeof a === 'number' && a <= b,
   in: (a, b) => Array.isArray(b) && b.includes(a),
   nin: (a, b) => Array.isArray(b) && !b.includes(a),
-  contains: (a, b) => typeof a === 'string' && a.includes(String(b)),
-  matches: (a, b) => typeof a === 'string' && toRegExp(b).test(a),
+  contains: (a, b, allowing) => textMatches(a, (s) => s.includes(String(b)), allowing),
+  matches: (a, b, allowing) => textMatches(a, (s) => testInTime(toRegExp(b), s), allowing),
   exists: (a, b) => (a !== undefined && a !== null) === Boolean(b),
 };
 
@@ -138,9 +198,11 @@ function pluck(obj, dotted) {
  *
  * @param {Record<string, unknown>} clause
  * @param {object} ctx
+ * @param {boolean} [allowing]  The rule would let the call through, so doubt
+ *   counts against it. See `textMatches`.
  * @returns {boolean}
  */
-function matchClause(clause, ctx) {
+function matchClause(clause, ctx, allowing = false) {
   for (const [field, cond] of Object.entries(clause)) {
     const actual = pluck(ctx, field);
 
@@ -148,7 +210,7 @@ function matchClause(clause, ctx) {
       for (const [op, operand] of Object.entries(cond)) {
         const fn = OPERATORS[op];
         if (!fn) throw new Error(`unknown operator "${op}" on field "${field}"`);
-        if (!fn(actual, operand)) return false;
+        if (!fn(actual, operand, allowing)) return false;
       }
       continue;
     }
@@ -166,22 +228,150 @@ function matchClause(clause, ctx) {
   return true;
 }
 
+/** What each part of a policy may hold. */
+const FIELDS = {
+  policy: ['version', 'name', 'description', 'templates', 'defaults', 'rules', 'budgets', 'rateLimits', 'egress'],
+  defaults: ['outcome'],
+  egress: ['denySecrets', 'denyPii'],
+  rules: ['id', 'when', 'match', 'then', 'reason', 'description'],
+  budgets: ['id', 'when', 'match', 'field', 'limit', 'window', 'per', 'then', 'reason', 'description'],
+  rateLimits: ['id', 'when', 'match', 'limit', 'window', 'per', 'then', 'reason', 'description'],
+};
+
+/** What a rule can look at: the parts of a call `decide` is given. */
+const CONTEXT = ['kind', 'target', 'params', 'metrics', 'actor'];
+
 /**
- * @param {object} rule
+ * Words that would change what a rule does if they meant anything here.
+ * Ignored, `"enabled": false` leaves a rule on and `"except"` excepts nothing.
+ */
+const NOT_SUPPORTED = new Set([
+  'enabled', 'disabled', 'if', 'unless', 'except', 'exclude', 'not', 'and', 'or', 'any', 'all', 'priority', 'effect',
+]);
+
+/**
+ * How many single-character edits apart two names are, ignoring case and
+ * separators.
+ *
+ * @param {string} a
+ * @param {string} b
+ */
+function editDistance(a, b) {
+  const [x, y] = [a, b].map((s) => s.toLowerCase().replace(/[-_\s]/g, ''));
+  let row = Array.from({ length: y.length + 1 }, (_, i) => i);
+  /** @type {number[]} */
+  let before = [];
+  for (let i = 1; i <= x.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= y.length; j++) {
+      next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (x[i - 1] === y[j - 1] ? 0 : 1));
+      // Two letters swapped ("thne") are one slip, not two.
+      if (i > 1 && j > 1 && x[i - 1] === y[j - 2] && x[i - 2] === y[j - 1]) next[j] = Math.min(next[j], before[j - 2] + 1);
+    }
+    before = row;
+    row = next;
+  }
+  return row[y.length];
+}
+
+/**
+ * Refuse a field that is probably a misspelling of one that matters, or that
+ * reads as if it did something. `"thne": "deny"` used to load as a rule with
+ * no outcome, which only tags a call and lets it through. Anything else
+ * unknown (an owner, a ticket number) is left alone.
+ *
+ * @param {any} part
+ * @param {keyof typeof FIELDS} kind
  * @param {string} where
  */
+function checkFields(part, kind, where) {
+  if (part === null || typeof part !== 'object' || Array.isArray(part)) throw new Error(`${where} must be an object`);
+  for (const [name, value] of Object.entries(part)) {
+    if (FIELDS[kind].includes(name)) continue;
+    const near = FIELDS[kind].find((known) => editDistance(name, known) <= (known.length <= 4 ? 1 : 2));
+    if (near) throw new Error(`${where}: unknown field "${name}"; did you mean "${near}"?`);
+    if (OUTCOMES.has(/** @type {any} */ (value))) {
+      throw new Error(`${where}: "${name}": "${value}" does nothing; an outcome goes in "then"`);
+    }
+    if (NOT_SUPPORTED.has(name)) throw new Error(`${where}: "${name}" is not something a policy can say, and would be ignored`);
+  }
+}
+
+/**
+ * Refuse a path to something no call has. A deny rule on `"tool"` never
+ * matched anything, because the tool's name is `target`.
+ *
+ * @param {string} field
+ * @param {string} where
+ * @param {string[]} [roots]
+ */
+function checkPath(field, where, roots = CONTEXT) {
+  const root = String(field).split('.')[0];
+  if (roots.includes(root)) return;
+  const hint = root === 'tool' || root === 'name' ? ' (the tool\'s name is "target")'
+    : root === 'args' || root === 'arguments' || root === 'input' ? ' (arguments are under "params")' : '';
+  throw new Error(`${where}: "${field}" is not part of a call${hint}; use ${roots.join(', ')}`);
+}
+
+/**
+ * What an operator can be given. A deny rule with `in` and a single name, not
+ * a list, compared false with everything.
+ *
+ * @param {string} op
+ * @param {unknown} operand
+ * @returns {string | null}  What it needs instead, or null.
+ */
+function operandProblem(op, operand) {
+  switch (op) {
+    case 'in':
+    case 'nin':
+      return Array.isArray(operand) ? null : 'needs a list';
+    case 'gt':
+    case 'gte':
+    case 'lt':
+    case 'lte':
+      return operand !== null && operand !== '' && typeof operand !== 'boolean' && Number.isFinite(Number(operand)) ? null : 'needs a number';
+    case 'exists':
+      return typeof operand === 'boolean' ? null : 'needs true or false';
+    case 'contains':
+      return typeof operand === 'string' || typeof operand === 'number' ? null : 'needs text';
+    case 'matches':
+      return typeof operand === 'string' ? null : 'needs a pattern, as text';
+    default:
+      return null;
+  }
+}
+
+/**
+ * @param {any} rule
+ * @param {'rules' | 'budgets' | 'rateLimits'} where
+ */
 function validateRule(rule, where) {
-  if (!rule.id) throw new Error(`${where}: every rule needs an id`);
+  if (!rule?.id) throw new Error(`${where}: every rule needs an id`);
+  checkFields(rule, where, `${where} (${rule.id})`);
   if (rule.then !== undefined && !OUTCOMES.has(rule.then)) {
     throw new Error(`${where} (${rule.id}): "then" must be allow, deny, or escalate`);
   }
+  if (rule.when !== undefined && rule.match !== undefined) {
+    throw new Error(`${where} (${rule.id}): "when" and "match" are the same thing, and only one would be used`);
+  }
   const clause = rule.when ?? rule.match ?? {};
+  if (typeof clause !== 'object' || Array.isArray(clause)) {
+    throw new Error(`${where} (${rule.id}): "${rule.when !== undefined ? 'when' : 'match'}" must be an object of field to condition`);
+  }
+  if (rule.per !== undefined) checkPath(rule.per, `${where} (${rule.id}), "per"`);
   for (const [field, cond] of Object.entries(clause)) {
+    checkPath(field, `${where} (${rule.id})`);
     if (cond !== null && typeof cond === 'object' && !Array.isArray(cond)) {
+      if (Object.keys(cond).length === 0) {
+        throw new Error(`${where} (${rule.id}): the condition on "${field}" is empty, and would match anything`);
+      }
       for (const [op, operand] of Object.entries(cond)) {
-        if (!OPERATORS[op]) {
+        if (!Object.hasOwn(OPERATORS, op)) {
           throw new Error(`${where} (${rule.id}): unknown operator "${op}" on "${field}"`);
         }
+        const problem = operandProblem(op, operand);
+        if (problem) throw new Error(`${where} (${rule.id}): "${op}" on "${field}" ${problem}, got ${JSON.stringify(operand)}`);
         // Compile now so a broken pattern fails at load, not at the moment a
         // deny rule was supposed to fire.
         if (op === 'matches') {
@@ -215,6 +405,9 @@ export class Policy {
     if (doc?.version !== 1) {
       throw new Error('policy: expected { "version": 1 }');
     }
+    checkFields(doc, 'policy', 'policy');
+    if (doc.defaults !== undefined) checkFields(doc.defaults, 'defaults', 'policy.defaults');
+    if (doc.egress !== undefined) checkFields(doc.egress, 'egress', 'policy.egress');
     this.doc = doc;
     this.name = doc.name ?? 'unnamed';
 
@@ -234,6 +427,7 @@ export class Policy {
       validateRule(b, 'budgets');
       if (typeof b.limit !== 'number') throw new Error(`budgets (${b.id}): numeric limit required`);
       if (!b.field) throw new Error(`budgets (${b.id}): "field" is required`);
+      checkPath(b.field, `budgets (${b.id}), "field"`, ['metrics', 'params']);
       parseWindow(b.window ?? '24h');
     });
     this.rateLimits.forEach((r) => {
@@ -316,7 +510,7 @@ export class Policy {
 
     for (const rule of this.rules) {
       const clause = rule.when ?? rule.match ?? {};
-      if (!matchClause(clause, evalCtx)) continue;
+      if (!matchClause(clause, evalCtx, rule.then === 'allow')) continue;
       fired.push(rule.id);
       if (rule.then === undefined) continue;
 
@@ -399,6 +593,9 @@ export class Policy {
       const used = history ? history.countSince(limit, windowMs, evalCtx) : 0;
       if (used >= limit.limit) {
         fired.push(limit.id);
+        // "allow" notes that the limit was passed. It is not a decision, and
+        // must not end the search before a later limit that is one.
+        if (limit.then === 'allow') continue;
         return {
           outcome: /** @type {Outcome} */ (limit.then ?? 'deny'),
           rules: fired,
@@ -427,6 +624,7 @@ export class Policy {
       const proposed = raw === undefined || raw === null ? 0 : typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN;
       if (!Number.isFinite(proposed) || (field.startsWith('metrics.') && unreadable.has(field.slice('metrics.'.length)))) {
         fired.push(budget.id);
+        if (budget.then === 'allow') continue;
         return {
           outcome: /** @type {Outcome} */ (budget.then ?? 'escalate'),
           rules: fired,
@@ -435,18 +633,22 @@ export class Policy {
           meta: { limit: budget.limit, window: budget.window ?? '24h', unreadable: field },
         };
       }
+      // How much moves, whichever way. Taken as signed, one call for -1000
+      // gave a budget 1000 of room, and nothing says the tool refused it.
+      const amount = Math.abs(proposed);
       const spent = history ? history.sumSince(budget, windowMs, evalCtx) : 0;
-      if (spent + proposed > budget.limit) {
+      if (spent + amount > budget.limit) {
         fired.push(budget.id);
+        if (budget.then === 'allow') continue;
         return {
           outcome: /** @type {Outcome} */ (budget.then ?? 'escalate'),
           rules: fired,
           reason:
             `budget ${budget.id} would be exceeded: ${spent} already committed ` +
-            `plus ${proposed} proposed, against a cap of ${budget.limit} per ` +
+            `plus ${amount} proposed, against a cap of ${budget.limit} per ` +
             `${budget.window ?? '24h'}`,
           policy: this.hash,
-          meta: { spent, proposed, limit: budget.limit, window: budget.window ?? '24h' },
+          meta: { spent, proposed: amount, limit: budget.limit, window: budget.window ?? '24h' },
         };
       }
     }
@@ -485,6 +687,39 @@ export class History {
      * @type {number | undefined}
      */
     this.now = undefined;
+    /**
+     * For each entry, the latest time any entry up to it carries. Looking
+     * back from the end can stop where this falls behind the window: nothing
+     * earlier is in it, even if a clock stepped back somewhere. Without it
+     * every decision read the log's whole history, once per limit.
+     * @type {number[]}
+     */
+    this._latest = [];
+  }
+
+  /**
+   * The entries that may fall after `cutoff`, oldest first.
+   *
+   * @param {number} cutoff
+   * @returns {import('./receipt.js').Receipt[]}
+   * @private
+   */
+  _since(cutoff) {
+    if (this._latest.length > this.entries.length) this._latest.length = 0;
+    for (let i = this._latest.length; i < this.entries.length; i++) {
+      const at = Date.parse(this.entries[i].ts);
+      // A time that cannot be read counts as inside every window, as ever.
+      this._latest.push(Math.max(this._latest[i - 1] ?? -Infinity, Number.isNaN(at) ? Infinity : at));
+    }
+    // `_latest` never falls, so the first entry worth reading is a search away.
+    let lo = 0;
+    let hi = this._latest.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this._latest[mid] < cutoff) lo = mid + 1;
+      else hi = mid;
+    }
+    return this.entries.slice(lo);
   }
 
   /**
@@ -519,7 +754,7 @@ export class History {
       : evalCtx;
     const scope = rule.per ? scopeKey(pluck(current, rule.per)) : undefined;
 
-    return this.entries.filter((e) => {
+    return this._since(cutoff).filter((e) => {
       // An outcome receipt restates an intent that was already counted.
       // Including both would silently halve every budget.
       if (e.phase === 'outcome') return false;
@@ -559,7 +794,7 @@ export class History {
       const v = Number(
         pluck({ metrics: e.action.metrics ?? {}, params: e.action.params?.preview ?? {} }, rule.field),
       );
-      if (Number.isFinite(v)) total += v;
+      if (Number.isFinite(v)) total += Math.abs(v);
     }
     return total;
   }

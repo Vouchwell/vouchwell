@@ -10,8 +10,13 @@
  */
 import { StringDecoder } from 'node:string_decoder';
 export declare class LineFramer {
-    /** @type {string} */
-    _buf: string;
+    /**
+     * A line still arriving, in the pieces it came in. Joined only once it is
+     * whole: searching or copying it again for every chunk made one large
+     * message cost the square of its size.
+     * @type {string[]}
+     */
+    _parts: string[];
     _decoder: StringDecoder;
     constructor();
     /**
@@ -29,6 +34,19 @@ export declare class LineFramer {
         raw: string;
         error?: Error;
     }[];
+    /**
+     * What is left when the stream ends: a last message whose sender did not
+     * finish it with a newline.
+     *
+     * @returns {{ message?: unknown, raw: string, error?: Error }[]}
+     */
+    end(): {
+        message?: unknown;
+        raw: string;
+        error?: Error;
+    }[];
+    /** The line so far, which is then no longer held. @returns {string} */
+    _take(): string;
     /** @returns {string} Any trailing partial line, for diagnostics on exit. */
     get pending(): string;
 }
@@ -45,6 +63,16 @@ export declare function encode(msg: unknown): string;
  * @returns {boolean}
  */
 export declare function isRequest(msg: any): boolean;
+/**
+ * Whether a message asks for a tool to be run, answerable or not. `isRequest`
+ * is not the question to ask of one: a `tools/call` with no id, or a null
+ * one, is no request by the letter of JSON-RPC, and a server may run it
+ * anyway.
+ *
+ * @param {any} msg
+ * @returns {boolean}
+ */
+export declare function isToolCall(msg: any): boolean;
 /**
  * @param {any} msg
  * @returns {boolean}

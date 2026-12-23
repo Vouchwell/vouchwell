@@ -445,3 +445,97 @@ test('a pattern written with the g or y flag decides the same way every time', (
     assert.equal(decide('select 1; DROP TABLE users'), 'deny', `/${flags} anywhere in the string`);
   }
 });
+
+// ── what a policy may not quietly get wrong ──────────────────────────────
+
+const rule = (/** @type {object} */ r) => pol({ rules: [{ id: 'r', when: { target: 'x' }, then: 'deny', ...r }] });
+
+test('a misspelled field is a load error, never a rule that lets calls through', () => {
+  const cases = /** @type {[() => unknown, RegExp][]} */ ([
+    [() => pol({ rules: [{ id: 'r', when: { target: 'x' }, thne: 'deny' }] }), /unknown field "thne"; did you mean "then"/],
+    [() => pol({ rules: [{ id: 'r', wehn: { target: 'x' }, then: 'allow' }] }), /did you mean "when"/],
+    [() => pol({ rules: [{ id: 'r', when: { target: 'x' }, action: 'deny' }] }), /an outcome goes in "then"/],
+    [() => pol({ egress: { deny_secret: true } }), /did you mean "denySecrets"/],
+    [() => pol({ default: { outcome: 'deny' } }), /did you mean "defaults"/],
+    [() => pol({ defaults: { outcom: 'deny' } }), /did you mean "outcome"/],
+    [() => pol({ rate_limit: [] }), /did you mean "rateLimits"/],
+    [() => rule({ enabled: false }), /"enabled" is not something a policy can say/],
+    [() => rule({ match: { target: 'y' } }), /only one would be used/],
+  ]);
+  for (const [load, message] of cases) assert.throws(load, message);
+  // What is only a note stays allowed.
+  rule({ owner: 'payments team', ticket: 'SEC-12' });
+});
+
+test('a condition that could never match is a load error', () => {
+  const cases = /** @type {[object, RegExp][]} */ ([
+    [{ tool: 'stripe.refund' }, /the tool's name is "target"/],
+    [{ 'args.sql': 'x' }, /arguments are under "params"/],
+    [{ target: { in: 'x' } }, /"in" on "target" needs a list/],
+    [{ 'metrics.amount_usd': { gt: '$100' } }, /needs a number/],
+    [{ 'params.to': { exists: 'false' } }, /needs true or false/],
+    [{ target: {} }, /is empty, and would match anything/],
+    [/** @type {any} */ (['x']), /must be an object/],
+  ]);
+  for (const [when, message] of cases) assert.throws(() => rule({ when }), message);
+  assert.throws(() => pol({ budgets: [{ id: 'b', field: 'amount_usd', limit: 1 }] }), /"amount_usd" is not part of a call/);
+  assert.throws(() => pol({ rateLimits: [{ id: 'l', limit: 1, per: 'principal' }] }), /"principal" is not part of a call/);
+  assert.throws(() => rule({ when: { target: { toString: 'x' } } }), /unknown operator "toString"/);
+});
+
+test('a rule about a command means the same when the command is a list', () => {
+  const p = pol({
+    defaults: { outcome: 'deny' },
+    rules: [
+      { id: 'no-rm', when: { 'params.command': { matches: '\\brm\\b.*-rf' } }, then: 'deny' },
+      { id: 'tmp', when: { 'params.paths': { matches: '^/tmp/' } }, then: 'allow' },
+    ],
+  });
+  const fired = (/** @type {object} */ params) => p.decide(ctx('sh', params)).rules;
+  assert.deepEqual(fired({ command: ['rm', '-rf', '/'] }), ['no-rm']);
+  assert.deepEqual(fired({ command: ['bash', '-c', 'rm -rf /'] }), ['no-rm']);
+  assert.deepEqual(fired({ paths: ['/tmp/a', '/tmp/b'] }), ['tmp']);
+  assert.deepEqual(fired({ paths: ['/tmp/a', '/etc/passwd'] }), [], 'one good item does not carry the rest');
+  assert.deepEqual(fired({ paths: [] }), []);
+  assert.deepEqual(fired({ paths: ['/tmp/a', 7] }), []);
+});
+
+test('an argument written to be slow to check is refused, in bounded time', () => {
+  // A coding agent stops waiting for its hook after 30 s and runs the call.
+  const p = pol({
+    defaults: { outcome: 'deny' },
+    rules: [
+      { id: 'force', when: { 'params.command': { matches: '\\bgit\\s+push\\b[^;&|]*(\\s--force\\b)' } }, then: 'deny' },
+      { id: 'pushes', when: { 'params.other': { matches: '\\bgit\\s+push\\b[^;&|]*(\\s--dry-run\\b)' } }, then: 'allow' },
+    ],
+  });
+  const slow = 'git push '.repeat(80_000);
+  const started = performance.now();
+  assert.deepEqual(p.decide(ctx('sh', { command: slow })).rules, ['force'], 'a rule that stops counts doubt as a match');
+  assert.deepEqual(p.decide(ctx('sh', { other: slow })).rules, [], 'and one that allows does not');
+  assert.ok(performance.now() - started < 10_000, `took ${Math.round(performance.now() - started)} ms`);
+  assert.equal(p.decide(ctx('sh', { command: `echo ${'x'.repeat(100_000)}; git push --force` })).rules[0], 'force');
+});
+
+test('a limit that only takes note does not hide one that stops', () => {
+  const p = pol({ rateLimits: [{ id: 'note', limit: 0, then: 'allow' }, { id: 'stop', limit: 0, then: 'deny' }] });
+  assert.deepEqual([p.decide(ctx('x', {})).outcome, p.decide(ctx('x', {})).rules], ['deny', ['note', 'stop']]);
+});
+
+test('history counts the same calls however long the log and whatever its clock did', () => {
+  const now = Date.parse('2026-06-01T12:00:00Z');
+  const at = (/** @type {number} */ minutesAgo) => ({
+    phase: 'intent', ts: new Date(now - minutesAgo * 60_000).toISOString(), decision: { outcome: 'allow' },
+    action: { kind: 'tool_call', target: 'x', metrics: {} }, actor: {},
+  });
+  // Newest last, with a clock that stepped back by hours and forward again.
+  const entries = /** @type {any[]} */ ([...Array.from({ length: 500 }, (_, i) => at(1000 - i)), at(30), at(300), at(290), at(20), at(5)]);
+  const history = new History([...entries]);
+  history.now = now;
+  const count = (/** @type {number} */ minutes) => history.countSince({}, minutes * 60_000, {});
+  for (const minutes of [10, 25, 60, 295, 700, 5000]) {
+    assert.equal(count(minutes), entries.filter((e) => Date.parse(e.ts) >= now - minutes * 60_000).length, `${minutes} minutes`);
+  }
+  history.push(/** @type {any} */ (at(1)));
+  assert.equal(count(10), 2);
+});

@@ -60,6 +60,32 @@ export function buildCheckpoint(args) {
 }
 
 /**
+ * What is wrong with the shape of a checkpoint's body, or null when nothing
+ * is: "size must be a whole number", to read after "the checkpoint's".
+ *
+ * A signature says who wrote a body, not that its fields are the types the
+ * code comparing them expects. A size of `"5"` is not less than, equal to or
+ * greater than 5 under strict comparison, so a witness that checked only the
+ * signature let one past every rule it has about sizes. Checked by witnesses
+ * before they sign, and by every verifier.
+ *
+ * @param {unknown} body
+ * @returns {string | null}
+ */
+export function checkpointBodyProblem(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return 'body must be an object';
+  const b = /** @type {Record<string, unknown>} */ (body);
+  if (typeof b.log !== 'string' || b.log === '') return 'log must be a non-empty string';
+  if (!Number.isSafeInteger(b.size) || /** @type {number} */ (b.size) < 0) return 'size must be a whole number, zero or more';
+  for (const field of ['root', 'head']) {
+    const v = b[field];
+    if (typeof v !== 'string' || !/^[0-9a-f]{64}$/.test(v)) return `${field} must be 64 lowercase hex characters`;
+  }
+  if (typeof b.ts !== 'string' || b.ts === '') return 'ts must be a non-empty string';
+  return null;
+}
+
+/**
  * @param {CheckpointBody} body
  * @returns {Buffer}
  */
@@ -146,6 +172,8 @@ export function verifyCheckpoint(checkpoint, keyring, opts = {}) {
   if (checkpoint.body.v !== CHECKPOINT_VERSION) {
     issues.push(`unsupported checkpoint version ${checkpoint.body.v}`);
   }
+  const malformed = checkpointBodyProblem(checkpoint.body);
+  if (malformed) issues.push(`malformed checkpoint: ${malformed}`);
 
   const digest = checkpointDigest(checkpoint.body);
   let hasLogSig = false;

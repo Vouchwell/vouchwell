@@ -1,4 +1,6 @@
 import { hex } from './hash.js';
+import { checkpointDigest } from './checkpoint.js';
+import { identityFromPublicKey, verify } from './keys.js';
 
 /**
  * Ask a witness to counter-sign a checkpoint: the client half of
@@ -119,7 +121,38 @@ export async function witnessCheckpoint(a) {
   if (res.status !== 200 || !res.json?.signature || !res.json?.witness) {
     throw failure(res, 'asking the witness to co-sign');
   }
-  return { ...res.json, from };
+  return { ...res.json, ...checkedAnswer(res.json, cp), from };
+}
+
+/**
+ * A witness's answer, held to what was asked of it: a signature by the key it
+ * names, over this checkpoint. Callers keep the key and the signature with
+ * the log, so an answer that does not verify, or that names somebody else's
+ * key id, must not get that far.
+ *
+ * @param {any} json
+ * @param {import('./checkpoint.js').Checkpoint} cp
+ */
+function checkedAnswer(json, cp) {
+  const { signature, witness } = json;
+  let kid = null;
+  try {
+    kid = identityFromPublicKey(witness.publicKey).kid;
+  } catch {
+    // Not a key at all; refused below.
+  }
+  if (kid === null || kid !== witness.kid || signature.kid !== kid || !verify(witness.publicKey, checkpointDigest(cp.body), signature.sig)) {
+    throw new WitnessRefusal('bad_signature', 'the witness answered with a signature that does not verify over this checkpoint; nothing was kept');
+  }
+  return {
+    witness: { kid, publicKey: witness.publicKey },
+    signature: {
+      role: /** @type {const} */ ('witness'),
+      kid,
+      sig: signature.sig,
+      ...(typeof signature.ts === 'string' ? { ts: signature.ts } : {}),
+    },
+  };
 }
 
 /**

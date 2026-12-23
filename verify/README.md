@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: Vouchwell/vouchwell/verify@v0.8.2   # better: the release's full commit SHA
+      - uses: Vouchwell/vouchwell/verify@v0.8.5   # better: the release's full commit SHA
         with:
           log-keys: evidence/log-keys.json
 ```
@@ -30,13 +30,13 @@ A bundle on its own proves that *someone* signed a consistent history. Anyone
 can make one of those with a fresh key. Pinning says it was *your* log:
 
 ```bash
-vw keys                      # prints this log's kid and public key
+vw keys --json > evidence/log-keys.json
 ```
 
-Put it in a file next to the bundles, so a new key arrives as a reviewed change:
+Kept in a file next to the bundles, a new key arrives as a reviewed change:
 
 ```json
-[ { "kid": "pw1…", "publicKey": "7S5Z…" } ]
+{ "pw1…": "7S5Z…" }
 ```
 
 or inline, as `log-key: pw1…=7S5Z…`. With a key pinned, a bundle signed by

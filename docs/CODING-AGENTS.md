@@ -110,8 +110,8 @@ its own `actor.session` (`cc_<session id>`).
 
 Every template works here. These three are written for coding agents:
 
-- **`coding-agent`** refuses reading or writing secret files (`.env`, private
-  keys, credential files) and touching the agent's own audit log. A person must
+- **`coding-agent`** refuses reading, searching or writing secret files (`.env`,
+  private keys, credential files) and touching the agent's own audit log. A person must
   approve shell commands that name a secret file, and skipping git hooks
   (`--no-verify`).
 - **`shell-safety`** refuses `rm -rf`, force-pushes, disk formatting and piping
@@ -126,6 +126,15 @@ vw hook install --monitor          # record what would be blocked, block nothing
 # … a few days of normal work …
 vw policy test                     # which past calls the policy would change
 vw hook install                    # then enforce
+```
+
+### Budgets for what an agent spends
+
+Coding agents call MCP servers too, as tools like `mcp__stripe__refund`. Say where
+the amount is, as for `vw proxy`, and budgets cover them:
+
+```json
+{ "metrics": { "*stripe*": { "amount_usd": { "from": "params.amount", "scale": 0.01 } } } }
 ```
 
 ## Settings
@@ -164,7 +173,13 @@ In `vouchwell.config.json`:
 - `--local` writes to `.claude/settings.local.json`, which is not shared.
 - `--command` sets the exact command Claude Code runs.
 
-`vw hook uninstall` removes only the entries `vw hook install` added.
+Installing again replaces the hook, so switching between `--monitor` and
+enforcing never leaves both. `vw hook uninstall` removes only the entries
+`vw hook install` added.
+
+The log's folder carries a `.gitignore` of its own that keeps the signing key and
+the salts out of a commit, since an agent working in the project may well run
+`git add -A`.
 
 ## To publish the log
 

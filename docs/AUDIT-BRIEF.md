@@ -20,14 +20,14 @@ their author thought to check.
 
 | File | Lines | Why it matters |
 | --- | ---: | --- |
-| `packages/core/src/merkle.js` | ~375 | RFC 6962 tree, inclusion and consistency proofs. **The highest-value target.** |
+| `packages/core/src/merkle.js` | ~390 | RFC 6962 tree, inclusion and consistency proofs. **The highest-value target.** |
 | `packages/core/src/canonical.js` | ~110 | RFC 8785. If two parties disagree on bytes, every signature is arguable. |
-| `packages/core/src/receipt.js` | ~375 | What is signed, what is chained, the salted commitments, and the shape checks that keep a malformed-but-validly-signed receipt from reaching storage |
+| `packages/core/src/receipt.js` | ~390 | What is signed, what is chained, the salted commitments, and the shape checks that keep a malformed-but-validly-signed receipt from reaching storage |
 | `packages/core/src/hash.js` | ~76 | Domain separation |
-| `packages/core/src/keys.js` | ~180 | Ed25519, a hand-assembled DER SPKI header, and strict base64url decoding |
-| `packages/core/src/checkpoint.js` | ~225 | Signed tree heads, witness co-signatures, witness pinning |
-| `packages/server/src/store.js` → `ingest()` | ~155 | The admission checks |
-| `packages/server/src/app.js` → `/v1/witness/cosign` | ~170 | Split-view refusal, the log-to-key binding, and their shared transaction boundary |
+| `packages/core/src/keys.js` | ~195 | Ed25519, a hand-assembled DER SPKI header, and strict base64url decoding |
+| `packages/core/src/checkpoint.js` | ~265 | Signed tree heads, witness co-signatures, witness pinning |
+| `packages/server/src/store.js` → `ingest()` | ~110 | The admission checks |
+| `packages/server/src/app.js` → `/v1/witness/cosign` | ~200 | Split-view refusal, the log-to-key binding, and their shared transaction boundary |
 
 Out of scope unless you want to: the console, the CLI, the policy engine
 (security-relevant but not cryptographic), backups.
@@ -36,7 +36,7 @@ Out of scope unless you want to: the console, the CLI, the policy engine
 
 ```bash
 npm install          # zero external dependencies; installs 5 workspace links
-npm test             # 400+ tests
+npm test             # 750+ tests
 node --no-warnings=ExperimentalWarning packages/server/bench/load.js
 npm run demo         # attacks a real log four ways
 ```
@@ -46,7 +46,7 @@ There is also a from-scratch second implementation of the verifier
 first over honest, tampered and 650 randomly mutated bundles:
 
 ```bash
-node --no-warnings=ExperimentalWarning --test 'site/test/*.test.js'   # 65 tests
+node --no-warnings=ExperimentalWarning --test 'site/test/*.test.js'   # 74 tests
 ```
 
 Disagreement between the two on any bundle is itself a failing test. This is
@@ -274,6 +274,21 @@ Python SDK:
   field (`{ "<size>": [hex, …] }`, one proof from the latest witnessed
   checkpoint). The result reports `witnessedSize`: entries at or past it are
   signed by the log alone, and `vw check` says so.
+
+**Two more, on what a checkpoint is allowed to be**, found by reading the
+co-signing path end to end and fixed the same way in all three verifiers:
+
+- **A witness could be made to sign a split view.** The rules compared `size`
+  with the last size signed without checking its type. `"5"` is not `=== 5`, so
+  the same-size rule did not apply, and not `< 5`, so neither did the other; a
+  second root at size five was co-signed. `checkpointBodyProblem()` in
+  `checkpoint.js` now checks the whole body before anything reads a field.
+  *Worth attacking*: any other field a rule compares before its shape is known.
+- **A checkpoint's `log` was not compared with the bundle's.** A witness
+  remembers by log name, so an operator could have two histories witnessed under
+  two names and label both bundles alike. Verifiers now refuse a checkpoint that
+  names another log. The bundle's own `log` label is still only as good as the
+  reader's reason to expect it.
 
 Also worth knowing: `site/test/verify.test.js` runs the two independent
 verifiers over honest, tampered and 650 randomly mutated bundles and requires

@@ -28,6 +28,11 @@ unreachable keeps running and keeps recording locally, and ships the backlog
 when the hub returns. An audit service that could halt production would be
 removed from production after its first outage.
 
+An agent *started* during an outage enforces the policy it last fetched, kept in
+its log's folder (`hub-policy.json`), or else its local policy file. With
+neither, `vw proxy` does not start: running with no policy because a network call
+failed is the one thing worse than waiting. `--no-remote` runs without the hub.
+
 ---
 
 ## Quick start
@@ -51,7 +56,8 @@ server** with a domain, automatic HTTPS and a hardened setup, use `deploy/`:
 > --name witness`, `vw cosign --remote witness`) was run by hand against both
 > containers, through to `vw check --witnesses 1` on the resulting bundle.
 
-`bootstrap` prints an admin password and two API keys, once:
+`bootstrap` prints an admin password (unless you set `VOUCHWELL_ADMIN_PASSWORD`)
+and two API keys, once:
 
 ```
   org        acme  org_c8139b3e88ae61b955f1d961
@@ -88,7 +94,8 @@ edit is one more thing to get wrong in a container.
 | `VOUCHWELL_HOST` | `0.0.0.0` | |
 | `VOUCHWELL_DB` | `./data/vouchwell.db` | Put this on a durable volume. |
 | `VOUCHWELL_TRUST_PROXY` | `0` | Set to `1` **only** behind a proxy you control. |
-| `VOUCHWELL_CHECKPOINT_EVERY` | `500` | Receipts between automatic checkpoints. |
+| `VOUCHWELL_CHECKPOINT_EVERY` | `500` | New receipts in a log before it is checkpointed. Counted per log. |
+| `VOUCHWELL_CHECKPOINT_MINUTES` | `60` | Also checkpoint every log that has grown, this often, so a quiet log's newest receipts do not stay uncovered. `0` disables it. |
 | `VOUCHWELL_WITNESS_ONLY` | `0` | Set to `1` to run a witness and nothing else — see [Witnessing](#witnessing). |
 | `VOUCHWELL_WITNESS_JOURNAL` | `<db>.witness-journal` | What the witness signed, outside the database, so a restore can't make it forget: see [Backups](#a-witness-must-not-forget-what-it-signed). Put it on another volume. `off` disables it. |
 | `VOUCHWELL_EGRESS_ALLOW_PRIVATE` | `0` | Set to `1` to let outside witnesses, [event streams](STREAMING.md) and SSO discovery reach private addresses and plain http. Self-hosted hubs on their own network only; never a hosted one. |
@@ -104,6 +111,8 @@ edit is one more thing to get wrong in a container.
 | `VOUCHWELL_PUBLIC_URL` | unset | Base URL for those links, and for SSO's redirect URI. Set it behind a proxy. Without it, password resets are only issued to requests addressed to this machine (`localhost`, `127.x`, `[::1]`): anyone can request a reset, so its link is never built from a `Host` header the requester chose. |
 | `VOUCHWELL_OIDC_ALLOW_PRIVATE` | `0` | `1` lets an SSO provider live on a private address. Only for a self-hosted hub whose provider is on its own network. |
 | `VOUCHWELL_RETENTION_SWEEP_MINUTES` | `60` | How often retention runs. `0` disables it. |
+
+A numeric setting that is not a number stops the hub at startup, naming it.
 
 ### On `VOUCHWELL_TRUST_PROXY`
 
@@ -146,6 +155,11 @@ and every column that could name a person or a customer: tool, principal,
 agent, session, metrics and result. It keeps its sequence number, its hash, its
 link to the previous receipt, and four facts that identify nobody: when, what
 phase, what kind of action, and the outcome.
+
+A receipt's age is the older of its own timestamp and when the hub received it,
+since the agent writes the first. Approval requests past the period are deleted:
+each held the same redacted arguments and names as its call's receipt. Who
+decided what stays in the audit trail.
 
 **What it doesn't break.** The log's Merkle tree is built from those hashes,
 so after pruning:
@@ -217,7 +231,13 @@ always 64 bytes, which makes the encodings unambiguous.
 Recording a new key for a role retires the old one and keeps it forever, so a
 checkpoint signed by a retired key still verifies — otherwise rotating would
 silently invalidate the history it was meant to protect.
-`/.well-known/vouchwell` publishes every key, retired ones included.
+`/.well-known/vouchwell` publishes every key, retired ones included. Going back
+from an external signer to `local` puts the hub's own earlier key back in
+service rather than making a new one.
+
+Every signature an external signer returns is checked before it is stored or
+sent, so one that goes wrong after startup stops signing instead of leaving bad
+checkpoints behind.
 
 ---
 
@@ -328,7 +348,9 @@ A key never carries a scope the person or key that made it lacks, so an admin
 cannot mint `sso:write`, `witness:sign` or `receipts:write`. Only an owner can
 make someone an owner or change an owner's role.
 
-An agent needs `receipts:write logs:write logs:read policies:read`. Nothing more.
+An agent needs `receipts:write logs:write logs:read policies:read`. Nothing more:
+with `receipts:write` it can also raise an escalation and see how that one was
+decided, but not list anyone else's.
 Giving it `receipts:read` lets a compromised agent read back the entire
 organisation's history of what other agents did.
 
@@ -338,6 +360,29 @@ organisation's history of what other agents did.
 curl -X POST $HUB/v1/invites -H "authorization: Bearer $ADMIN" \
   -d '{"email":"auditor@bigfour.test","role":"auditor"}'
 ```
+
+An admin can do the same in the console, under **Settings**.
+
+Accounts are shared across a hub's organisations, and the link goes to whoever
+asked for it, so what accepting does depends on whose account it is:
+
+- **A new address** gets an account, and accepting sets its password.
+- **Someone with an account on this hub** is asked for the password they already
+  have, and joins your organisation when they give it. An invitation can never
+  change it: if it could, any organisation's admin could invite another's
+  owner and sign in as them.
+- **Someone already in your organisation** has their role changed, and no link is
+  made unless they never finished signing up.
+
+`POST /v1/members` adds an address directly, and refuses one that already has an
+account elsewhere: `409 use_invite`.
+
+**When someone leaves**, `DELETE /v1/members/:id`, or **Remove** in the console,
+ends their access at once, open sessions included. API keys they made belong to
+the organisation and keep working; the answer names them, so you can revoke the
+ones that should not. Only an owner can remove an owner, and the last one cannot
+be removed or demoted. If your identity provider still vouches for them and
+`autoProvision` is on, remove them there too, or they can sign in again.
 
 The link is returned **once** and never stored — only its hash is. Set
 `VOUCHWELL_NOTIFY_URL` and it is also POSTed to your own mail service;
@@ -349,7 +394,8 @@ Users reset their own passwords at `/forgot`. Four properties worth knowing:
 
 - Tokens are stored **only as hashes**, so a database leak does not hand over
   working reset links.
-- A new token **invalidates any outstanding one** of the same kind.
+- A new token **invalidates any outstanding one** of the same kind, from the
+  same organisation.
 - Setting a password **revokes every existing session** — a reset exists
   because the account may already be in someone else's hands.
 - Requesting a reset answers **identically** whether or not the address exists.
@@ -395,9 +441,10 @@ vw cosign --remote witness
 ```
 
 **Run a witness witness-only** (`VOUCHWELL_WITNESS_ONLY=1`, which
-`docker-compose.yml` already sets). It then answers exactly six routes —
-health, readiness, `/.well-known/vouchwell`, `/v1/me`, the witness key and
-co-signing — and 404s everything else: no console, no log ingest, no key
+`docker-compose.yml` already sets). It then answers health, readiness,
+`/.well-known/vouchwell`, `/v1/me`, the witness key, the position it last signed
+and co-signing — the list is `WITNESS_ONLY_ROUTES` in `app.js` — and 404s
+everything else: no console, no log ingest, no key
 management over HTTP, and no hub key created at all. A witness is the one
 component whose compromise defeats the split-view defence, so it should not
 be carrying a whole hub's surface for no reason. `bootstrap` refuses on a
@@ -410,7 +457,9 @@ sharing an organization could each bind the other's log name to their own key
 first and lock the other out. Running `witness-key` again for the same
 customer adds a credential, which is how rotating *that* starts.
 
-The witness enforces three rules and returns a signature only if all hold:
+The witness enforces three rules and returns a signature only if all hold. First
+it checks the checkpoint is well formed (`400 bad_checkpoint`): the rules compare
+sizes and roots, and a size of `"5"` is neither equal to 5 nor more or less than it.
 
 1. **Only the log signs for the log.** The first request for a log names the
    key its checkpoints are signed with (`logPublicKey` — `vw cosign` sends it);
@@ -572,11 +621,16 @@ so re-run `vw push` from each to refill the gap.
 
 ### Scaling
 
-The hub is single-writer per process. SQLite in WAL mode handles concurrent
+One process owns the database. SQLite in WAL mode handles concurrent
 readers comfortably, and ingest is a few hundred microseconds of verification
 plus one transaction. For more than one hub process, shard by organisation —
-each log has exactly one writer by design, so sharding is natural and needs no
+each log is one chain, signed by one key, so sharding is natural and needs no
 coordination.
+
+Verifying a log checks every signature in it, about a tenth of a millisecond
+each. The self-check, `GET /v1/logs/:log/audit` and the console do it in pieces,
+so the hub keeps answering agents meanwhile, and the console reuses a result for
+up to a minute while a log has not changed.
 
 ---
 
@@ -610,7 +664,7 @@ GET    /v1/policies/:slug                the active one — what agents fetch
 POST   /v1/policies/:slug                publish a new version
 POST   /v1/policies/:slug/activate       roll back to a version
 
-POST   /v1/approvals                     raise an escalation
+POST   /v1/approvals                     raise an escalation  [expiresInSeconds: how long the agent will wait]
 GET    /v1/approvals                     the inbox  [?status]
 GET    /v1/approvals/:id?wait=30         long-poll for a decision
 POST   /v1/approvals/:id/decide          { approved, note }
@@ -622,7 +676,8 @@ POST   /v1/integrations/slack/test       post a test message  (admin)
 POST   /v1/integrations/slack/interactions   Slack's button clicks, signed by Slack
 
 GET    /v1/keys · POST /v1/keys · DELETE /v1/keys/:id
-GET    /v1/members · POST /v1/members
+GET    /v1/members · POST /v1/members · DELETE /v1/members/:id
+POST   /v1/invites                       { email, role }  (admin)
 GET    /v1/events                        the hub's own hash-chained audit trail
 GET    /v1/usage
 GET    /v1/settings/retention            period, plan cap, pruned so far  (admin)
@@ -682,8 +737,9 @@ On `409 sequence_gap` the error carries the sequence to resume from. The
 Stated plainly, because a security product that hides its edges is selling
 confidence rather than evidence.
 
-1. **Single-writer per log.** By design — a chain has one author. Multiple
-   agents use multiple logs.
+1. **One key per log.** A chain has one signer. Several processes on one machine
+   can write one local log, taking turns; agents on different machines use
+   different logs.
 2. **Keys are bound to a log for its lifetime.** Rotation means registering a
    new log. A chain signed by two keys over its life is one whose validity
    depends on knowing exactly when the swap happened, which the log cannot

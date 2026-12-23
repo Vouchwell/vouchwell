@@ -208,6 +208,13 @@ export declare class Store {
      */
     checkpoint(orgId: string, logId: string, signer: import('./signer.js').Signer): Promise<import('@vouchwell/core').Checkpoint>;
     /**
+     * How many of a log's entries its latest checkpoint covers.
+     *
+     * @param {string} logId
+     * @returns {number}
+     */
+    checkpointedSize(logId: string): number;
+    /**
      * @param {string} orgId
      * @param {string} logId
      * @param {number} [limit]
@@ -325,11 +332,26 @@ export declare class Store {
      * phase, kind and outcome, which say nothing about anyone. The tree is built
      * from the hashes, so roots, checkpoints and witness signatures still verify.
      *
+     * A receipt's age is the older of what it says and when it arrived. Its own
+     * timestamp is the agent's to write, and one dated next century would
+     * otherwise be kept until then.
+     *
      * @param {string} orgId
      * @param {string} before  ISO time; receipts strictly older are pruned.
      * @returns {number} How many were pruned now.
      */
     prune(orgId: string, before: string): number;
+    /**
+     * Delete an organisation's approval requests older than `before`. Each
+     * holds the same redacted arguments and names as the receipt of its call,
+     * so keeping them past the retention period kept what pruning removed. Who
+     * decided what stays in the audit trail.
+     *
+     * @param {string} orgId
+     * @param {string} before
+     * @returns {number}
+     */
+    pruneApprovals(orgId: string, before: string): number;
     /**
      * Apply every organisation's retention. Run on a schedule by `serve`.
      *
@@ -405,6 +427,27 @@ export declare class Store {
             message: string;
         }[];
     };
+    /**
+     * `audit`, letting the hub answer other requests as it goes. Checking a
+     * signature takes about a tenth of a millisecond, so a log of a hundred
+     * thousand receipts is ten seconds in which nothing else would be served.
+     *
+     * @param {string} orgId
+     * @param {string} logId
+     * @returns {Promise<ReturnType<Store['audit']>>}
+     */
+    auditAsync(orgId: string, logId: string): Promise<ReturnType<Store['audit']>>;
+    /**
+     * The audit itself, pausing between pages of receipts. It covers the log as
+     * it was when it started: receipts are only ever added after that, so ones
+     * that arrive meanwhile are left for the next audit.
+     *
+     * @param {string} orgId
+     * @param {string} logId
+     * @returns {Generator<void, { ok: boolean, size: number, root: string, issues: { kind: string, seq?: number, message: string }[] }>}
+     * @private
+     */
+    private _auditSteps;
     /**
      * An evidence bundle for a third party, assembled from stored receipts.
      *
@@ -482,14 +525,6 @@ export declare class Store {
         issues: string[];
     };
     /**
-     * Look up the public half of any key that may have signed something in this
-     * org's bundles: the hub itself, a witness, or an agent's log key.
-     *
-     * @param {string} orgId
-     * @param {string} kid
-     * @returns {string|null}
-     */
-    /**
      * Keep the key of an outside witness an organisation uses, so the bundles
      * it exports can verify that witness's signatures. A label, not trust:
      * auditors who require witnesses pin keys they obtained elsewhere.
@@ -503,7 +538,15 @@ export declare class Store {
         kid: string;
         publicKey: string;
     }): void;
-    publicKeyFor(orgId: any, kid: any): import("node:sqlite").SQLOutputValue;
+    /**
+     * Look up the public half of any key that may have signed something in this
+     * org's bundles: the hub itself, a witness, or an agent's log key.
+     *
+     * @param {string} orgId
+     * @param {string} kid
+     * @returns {string|null}
+     */
+    publicKeyFor(orgId: string, kid: string): string | null;
     /**
      * The current, un-retired key for a role, if there is one.
      *
@@ -529,6 +572,19 @@ export declare class Store {
         privatePem: string | null;
         backend?: string;
     }): void;
+    /**
+     * @param {string} kid
+     * @param {string} role
+     * @private
+     */
+    private _makeCurrent;
+    /**
+     * Put this hub's most recent local key for a role back into service.
+     *
+     * @param {string} role
+     * @returns {any | null}  Its row, or null if there never was one.
+     */
+    reviveLocalKey(role: string): any | null;
     /**
      * Every server key that has ever signed, current and retired.
      *

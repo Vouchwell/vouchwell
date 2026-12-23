@@ -188,6 +188,34 @@ export class Auth {
     );
   }
 
+  /**
+   * How many owners an organisation has.
+   *
+   * @param {string} orgId
+   * @returns {number}
+   */
+  ownerCount(orgId) {
+    return Number(
+      this.db.prepare("SELECT count(*) AS n FROM memberships WHERE org_id = ? AND role = 'owner'").get(orgId)?.n ?? 0,
+    );
+  }
+
+  /**
+   * Take a person out of an organisation. Their account stays, with whatever
+   * other organisations it belongs to. Access ends at once: a session's
+   * organisations are looked up on every request.
+   *
+   * @param {string} orgId
+   * @param {string} userId
+   * @returns {boolean}  Whether they were a member.
+   */
+  removeMember(orgId, userId) {
+    return transact(this.db, () => {
+      this.db.prepare('DELETE FROM sso_identities WHERE org_id = ? AND user_id = ?').run(orgId, userId);
+      return this.db.prepare('DELETE FROM memberships WHERE org_id = ? AND user_id = ?').run(orgId, userId).changes > 0;
+    });
+  }
+
   /** @param {string} orgId */
   members(orgId) {
     return this.db
@@ -429,7 +457,7 @@ export function requireLog(principal, logId) {
  * near-identical implementations would mean two places to get consumption
  * wrong, and consumption is where these flows fail.
  *
- * Four rules, each closing a specific hole:
+ * Five rules, each closing a specific hole:
  *
  *   - **The token is never stored.** Only its hash. A database leak does not
  *     hand the attacker a working reset link for every account.
@@ -440,6 +468,11 @@ export function requireLog(principal, logId) {
  *   - **Setting a password revokes every session.** A reset exists because
  *     someone may have lost control of the account; leaving the attacker's
  *     session alive defeats the entire point.
+ *   - **An invitation never sets the password of an account that is already
+ *     someone's.** The link goes to the admin who asked for it, and accounts
+ *     are shared across the hub's organisations. For an account that exists
+ *     outside the inviting organisation, accepting asks for its current
+ *     password and only adds the membership (see `claimed`).
  */
 export class Tokens {
   /** @param {Auth} auth */
@@ -467,13 +500,15 @@ export class Tokens {
     const expiresAt = new Date(Date.now() + hours * 3_600_000).toISOString();
 
     return transact(this.db, () => {
-      // A newly issued token supersedes any outstanding one of the same kind.
+      // A newly issued token supersedes any outstanding one of the same kind,
+      // from the same organisation: one organisation inviting someone must
+      // not cancel another's invitation to them.
       this.db
         .prepare(
           `UPDATE tokens SET used_at = ?
-           WHERE user_id = ? AND kind = ? AND used_at IS NULL`,
+           WHERE user_id = ? AND kind = ? AND org_id IS ? AND used_at IS NULL`,
         )
-        .run(now(), args.userId, args.kind);
+        .run(now(), args.userId, args.kind, args.orgId ?? null);
 
       this.db
         .prepare(
@@ -512,23 +547,81 @@ export class Tokens {
   }
 
   /**
-   * Consume a token and set the password.
+   * Whether an account is already someone's, beyond a pending invitation from
+   * `orgId`: it has a password, a single sign-on identity, or a place in
+   * another organisation.
+   *
+   * An invitation link is handed to the admin who asked for it. If redeeming
+   * one could set the password of such an account, any organisation's admin
+   * could invite a person from another organisation, open the link
+   * themselves, and sign in as that person everywhere they belong.
+   *
+   * @param {string} userId
+   * @param {string | null} orgId
+   * @returns {boolean}
+   */
+  claimed(userId, orgId) {
+    const user = this.db.prepare('SELECT password_hash FROM users WHERE id = ?').get(userId);
+    if (user?.password_hash) return true;
+    if (this.db.prepare('SELECT 1 FROM sso_identities WHERE user_id = ? LIMIT 1').get(userId)) return true;
+    return Boolean(
+      this.db.prepare('SELECT 1 FROM memberships WHERE user_id = ? AND org_id IS NOT ? LIMIT 1').get(userId, orgId),
+    );
+  }
+
+  /**
+   * What redeeming a token will do: `set` a new password, or `join` an
+   * organisation with the account's current one.
+   *
+   * @param {{ kind: string, user_id: string, org_id: string | null }} row  From `peek`.
+   * @returns {'set' | 'join'}
+   */
+  mode(row) {
+    return row.kind === 'invite' && this.claimed(row.user_id, row.org_id) ? 'join' : 'set';
+  }
+
+  /**
+   * Invitations to one organisation that are still open, for people who are
+   * not members of it yet.
+   *
+   * @param {string} orgId
+   * @returns {{ email: string, role: string, expiresAt: string }[]}
+   */
+  openInvites(orgId) {
+    return this.db
+      .prepare(
+        `SELECT u.email, t.role, t.expires_at AS expiresAt FROM tokens t JOIN users u ON u.id = t.user_id
+         WHERE t.kind = 'invite' AND t.org_id = ? AND t.used_at IS NULL AND t.expires_at > ?
+           AND NOT EXISTS (SELECT 1 FROM memberships m WHERE m.org_id = t.org_id AND m.user_id = t.user_id)
+         ORDER BY t.created_at`,
+      )
+      .all(orgId, now())
+      .map((r) => ({ email: String(r.email), role: String(r.role), expiresAt: String(r.expiresAt) }));
+  }
+
+  /**
+   * Cancel a person's open invitations to an organisation.
+   *
+   * @param {string} orgId
+   * @param {string} userId
+   */
+  cancelInvites(orgId, userId) {
+    this.db
+      .prepare("UPDATE tokens SET used_at = ? WHERE kind = 'invite' AND org_id = ? AND user_id = ? AND used_at IS NULL")
+      .run(now(), orgId, userId);
+  }
+
+  /**
+   * Consume a token: set the account's password, or, for an invitation to an
+   * account that is already someone's, check its current one. See `mode`.
    *
    * @param {object} args
    * @param {string} args.token
-   * @param {string} args.password
+   * @param {string} args.password  The new password, or in `join` mode the current one.
    * @param {'invite'|'reset'} [args.kind]
-   * @returns {{ user: object, orgId: string|null }}
+   * @returns {{ user: object, orgId: string|null, mode: 'set' | 'join' }}
    */
   redeem(args) {
-    if (typeof args.password !== 'string' || args.password.length < 12) {
-      throw new StoreError(
-        400,
-        'weak_password',
-        'a password must be at least 12 characters',
-      );
-    }
-
     return transact(this.db, () => {
       // Re-read inside the transaction: between peek and redeem the token may
       // have been used by a concurrent request.
@@ -541,23 +634,44 @@ export class Tokens {
         );
       }
 
+      const mode = this.mode(row);
+      if (mode === 'join') {
+        // Any throw here rolls back, so a wrong password leaves the link usable.
+        const { password_hash: stored } = this.db.prepare('SELECT password_hash FROM users WHERE id = ?').get(row.user_id);
+        if (!stored) {
+          throw new StoreError(
+            409,
+            'password_needed',
+            'this address already has an account here, with no password yet; set one with "Forgotten your password?", then open this link again',
+          );
+        }
+        if (typeof args.password !== 'string' || !verifyPassword(args.password, stored)) {
+          throw new StoreError(401, 'invalid_credentials', 'this address already has an account here; enter its current password to join');
+        }
+      } else {
+        if (typeof args.password !== 'string' || args.password.length < 12) {
+          throw new StoreError(400, 'weak_password', 'a password must be at least 12 characters');
+        }
+        this.db
+          .prepare('UPDATE users SET password_hash = ? WHERE id = ?')
+          .run(hashPassword(args.password), row.user_id);
+
+        // Every existing session for this user ends. A reset exists because the
+        // account may already be in someone else's hands.
+        this.db
+          .prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
+          .run(now(), row.user_id);
+      }
       this.db.prepare('UPDATE tokens SET used_at = ? WHERE id = ?').run(now(), row.id);
-      this.db
-        .prepare('UPDATE users SET password_hash = ? WHERE id = ?')
-        .run(hashPassword(args.password), row.user_id);
 
-      // Every existing session for this user ends. A reset exists because the
-      // account may already be in someone else's hands.
-      this.db
-        .prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
-        .run(now(), row.user_id);
-
-      if (row.org_id && row.role) {
+      // Someone already a member keeps the role they have now: an admin may
+      // have changed it since the link was made.
+      if (row.org_id && row.role && !this.auth.membership(row.org_id, row.user_id)) {
         this.auth.addMember(row.org_id, row.user_id, row.role);
       }
 
       const user = this.db.prepare('SELECT * FROM users WHERE id = ?').get(row.user_id);
-      return { user, orgId: row.org_id };
+      return { user, orgId: row.org_id, mode };
     });
   }
 }

@@ -105,8 +105,7 @@ export function ttyApprover(opts = {}) {
     output.write(`  │ for      ${plain(req.actor.principal)}\n`);
     output.write(`  │ reason   ${plain(req.reason)}\n`);
     output.write(`  │ rules    ${plain(req.rules.join(', ')) || '—'}\n`);
-    const preview = plain(JSON.stringify(req.params));
-    output.write(`  │ args     ${preview.length > 160 ? preview.slice(0, 157) + '…' : preview}\n`);
+    for (const line of argumentLines(req.params)) output.write(`  │ ${line}\n`);
     output.write('  └' + '─'.repeat(58) + '\n');
 
     const rl = createInterface({ input, terminal: false });
@@ -136,6 +135,39 @@ export function ttyApprover(opts = {}) {
     const approved = answer === 'y' || answer === 'yes';
     return { approved, by, note: approved ? 'approved at the terminal' : 'declined at the terminal' };
   }
+}
+
+/** How much of a call's arguments the prompt shows before it says there is more. */
+const SHOWN_LINES = 40;
+const LINE_WIDTH = 100;
+
+/**
+ * A call's arguments, laid out for the prompt.
+ *
+ * On one line when they fit, and in full, indented, when they do not. They
+ * used to be cut at 160 characters with an ellipsis: whoever wrote the call
+ * could put the harmless part first, and the person saying yes had no sign of
+ * what they had not been shown.
+ *
+ * @param {unknown} params
+ * @returns {string[]}
+ */
+export function argumentLines(params) {
+  const short = plain(JSON.stringify(params ?? {}));
+  if (short.length <= LINE_WIDTH) return [`args     ${short}`];
+  const all = JSON.stringify(params, null, 2).split('\n').flatMap((line) => {
+    const text = plain(line);
+    const pieces = [];
+    for (let i = 0; i < text.length; i += LINE_WIDTH) pieces.push(text.slice(i, i + LINE_WIDTH));
+    return pieces;
+  });
+  const shown = all.slice(0, SHOWN_LINES);
+  const hidden = all.slice(SHOWN_LINES).reduce((n, line) => n + line.length, 0);
+  return [
+    'args',
+    ...shown.map((line) => `  ${line}`),
+    ...(hidden > 0 ? [`  !! ${hidden} MORE CHARACTERS NOT SHOWN. Say no unless you know what they are.`] : []),
+  ];
 }
 
 /**

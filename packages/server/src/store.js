@@ -20,6 +20,9 @@ import {
 } from '@vouchwell/core';
 import { newId, now, today, transact } from './db.js';
 
+/** Receipts an audit reads, and checks, at a time. */
+const AUDIT_PAGE = 250;
+
 /**
  * The hub's view of a customer's logs.
  *
@@ -131,11 +134,26 @@ export class Store {
       return existing;
     }
 
+    // One log, one name. Without this check the unique index refused the
+    // insert and the agent saw a 500, which reads as "the hub is down".
+    const canonical = args.canonical ?? args.slug;
+    const same = this.db
+      .prepare('SELECT slug FROM logs WHERE org_id = ? AND canonical = ?')
+      .get(args.orgId, canonical);
+    if (same) {
+      throw new StoreError(
+        409,
+        'log_already_registered',
+        `log ${canonical} is already on this hub as "${same.slug}"; push to it under that name`,
+        { slug: same.slug },
+      );
+    }
+
     const log = {
       id: newId('log'),
       org_id: args.orgId,
       slug: args.slug,
-      canonical: args.canonical ?? args.slug,
+      canonical,
       name: args.name ?? args.slug,
       kid: args.kid,
       public_key: args.publicKey,
@@ -319,6 +337,12 @@ export class Store {
           `expected seq ${expectSeq}, got ${receipt.seq} — resend from ${expectSeq}`,
           { expected: expectSeq, got: receipt.seq, head: log.head },
         );
+      }
+      // Retention, budgets and event streams all read this as a time, and it is
+      // the agent's to write: "zzz" would sort after every date and never be
+      // pruned.
+      if (!/^\d{4}-\d{2}-\d{2}T/.test(receipt.ts) || !Number.isFinite(Date.parse(receipt.ts))) {
+        throw new StoreError(422, 'receipt_rejected', `receipt ${receipt.seq} has no usable timestamp`, { seq: receipt.seq });
       }
       // verifyReceipt does not check `prev`'s type; the chain check below
       // assumed a string and answered a non-string with a 500.
@@ -597,6 +621,16 @@ export class Store {
   }
 
   /**
+   * How many of a log's entries its latest checkpoint covers.
+   *
+   * @param {string} logId
+   * @returns {number}
+   */
+  checkpointedSize(logId) {
+    return Number(this.db.prepare('SELECT max(size) AS n FROM checkpoints WHERE log_id = ?').get(logId)?.n ?? 0);
+  }
+
+  /**
    * @param {string} orgId
    * @param {string} logId
    * @param {number} [limit]
@@ -789,18 +823,40 @@ export class Store {
    * phase, kind and outcome, which say nothing about anyone. The tree is built
    * from the hashes, so roots, checkpoints and witness signatures still verify.
    *
+   * A receipt's age is the older of what it says and when it arrived. Its own
+   * timestamp is the agent's to write, and one dated next century would
+   * otherwise be kept until then.
+   *
    * @param {string} orgId
    * @param {string} before  ISO time; receipts strictly older are pruned.
    * @returns {number} How many were pruned now.
    */
   prune(orgId, before) {
-    return this.db
-      .prepare(
-        `UPDATE receipts SET body = '', target = '', principal = '', agent = '', session = '',
-           metrics = '{}', status = NULL, latency_ms = NULL, pruned_at = ?
-         WHERE org_id = ? AND ts < ? AND pruned_at IS NULL`,
-      )
-      .run(now(), orgId, before).changes;
+    let pruned = 0;
+    for (const column of ['ts', 'received_at']) {
+      pruned += Number(this.db
+        .prepare(
+          `UPDATE receipts SET body = '', target = '', principal = '', agent = '', session = '',
+             metrics = '{}', status = NULL, latency_ms = NULL, pruned_at = ?
+           WHERE org_id = ? AND ${column} < ? AND pruned_at IS NULL`,
+        )
+        .run(now(), orgId, before).changes);
+    }
+    return pruned;
+  }
+
+  /**
+   * Delete an organisation's approval requests older than `before`. Each
+   * holds the same redacted arguments and names as the receipt of its call,
+   * so keeping them past the retention period kept what pruning removed. Who
+   * decided what stays in the audit trail.
+   *
+   * @param {string} orgId
+   * @param {string} before
+   * @returns {number}
+   */
+  pruneApprovals(orgId, before) {
+    return Number(this.db.prepare('DELETE FROM approvals WHERE org_id = ? AND requested_at < ?').run(orgId, before).changes);
   }
 
   /**
@@ -819,14 +875,15 @@ export class Store {
       if (days === null) continue;
       const before = new Date(nowMs - days * 86_400_000).toISOString();
       const pruned = this.prune(org.id, before);
-      if (pruned > 0) {
+      const approvals = this.pruneApprovals(org.id, before);
+      if (pruned > 0 || approvals > 0) {
         this.recordEvent({
           orgId: org.id,
           actor: 'retention',
           actorKind: 'system',
           action: 'retention.pruned',
-          subject: `${pruned} receipt(s)`,
-          meta: { pruned, before, days },
+          subject: approvals ? `${pruned} receipt(s), ${approvals} approval request(s)` : `${pruned} receipt(s)`,
+          meta: { pruned, before, days, ...(approvals ? { approvals } : {}) },
         });
       }
       out.push({ orgId: org.id, before, pruned });
@@ -943,85 +1000,142 @@ export class Store {
    * @param {string} logId
    */
   audit(orgId, logId) {
+    const steps = this._auditSteps(orgId, logId);
+    for (;;) {
+      const step = steps.next();
+      if (step.done) return step.value;
+    }
+  }
+
+  /**
+   * `audit`, letting the hub answer other requests as it goes. Checking a
+   * signature takes about a tenth of a millisecond, so a log of a hundred
+   * thousand receipts is ten seconds in which nothing else would be served.
+   *
+   * @param {string} orgId
+   * @param {string} logId
+   * @returns {Promise<ReturnType<Store['audit']>>}
+   */
+  async auditAsync(orgId, logId) {
+    const steps = this._auditSteps(orgId, logId);
+    for (;;) {
+      const step = steps.next();
+      if (step.done) return step.value;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+
+  /**
+   * The audit itself, pausing between pages of receipts. It covers the log as
+   * it was when it started: receipts are only ever added after that, so ones
+   * that arrive meanwhile are left for the next audit.
+   *
+   * @param {string} orgId
+   * @param {string} logId
+   * @returns {Generator<void, { ok: boolean, size: number, root: string, issues: { kind: string, seq?: number, message: string }[] }>}
+   * @private
+   */
+  *_auditSteps(orgId, logId) {
     const log = this.log(orgId, logId);
     if (!log) throw new StoreError(404, 'no_such_log', 'no such log in this organization');
 
     /** @type {{ kind: string, seq?: number, message: string }[]} */
     const issues = [];
     const keyring = { [log.kid]: log.public_key };
-    const rows = this.db
-      .prepare('SELECT seq, hash, prev, body, pruned_at FROM receipts WHERE log_id = ? ORDER BY seq ASC')
-      .all(log.id);
+    const page = this.db.prepare(
+      'SELECT seq, hash, prev, body, pruned_at FROM receipts WHERE log_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?',
+    );
+    const checkpoints = this.checkpoints(orgId, logId, 1000);
+    // How far the log reached when this began. Rows past it that were there
+    // already (added behind the hub's back) are still counted below.
+    const stored = Number(this.db.prepare('SELECT count(*) AS n FROM receipts WHERE log_id = ?').get(log.id)?.n ?? 0);
 
     let prev = GENESIS_PREV;
     const tree = new MerkleTree();
+    let i = 0;
+    let after = -1;
 
-    for (const [i, row] of rows.entries()) {
-      if (row.pruned_at) {
-        // Retention cleared this receipt's content. What is left still has to
-        // link: its stored prev must be the hash before it, and the next
-        // receipt, whose signature covers its own prev, must name this hash.
-        // The tree is rebuilt from the same hashes, so the root and every
-        // checkpoint are still checked in full below.
+    while (i < stored) {
+      const rows = page.all(log.id, after, Math.min(AUDIT_PAGE, stored - i));
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        after = Number(row.seq);
         if (row.seq !== i) {
-          issues.push({ kind: 'sequence', seq: row.seq, message: `expected seq ${i}, stored ${row.seq}` });
+          issues.push({ kind: 'sequence', seq: after, message: `expected seq ${i}, stored ${row.seq}` });
         }
-        if (row.prev !== prev) {
-          issues.push({ kind: 'chain', seq: row.seq, message: `chain break at ${row.seq} (pruned)` });
+        i++;
+        if (row.pruned_at) {
+          // Retention cleared this receipt's content. What is left still has to
+          // link: its stored prev must be the hash before it, and the next
+          // receipt, whose signature covers its own prev, must name this hash.
+          // The tree is rebuilt from the same hashes, so the root and every
+          // checkpoint are still checked in full below.
+          if (row.prev !== prev) {
+            issues.push({ kind: 'chain', seq: after, message: `chain break at ${row.seq} (pruned)` });
+          }
+          prev = String(row.hash);
+          tree.append(unhex(String(row.hash)));
+          continue;
         }
-        prev = row.hash;
-        tree.append(unhex(row.hash));
-        continue;
+        let receipt;
+        try {
+          receipt = JSON.parse(String(row.body));
+        } catch {
+          // Damaged or rewritten behind the hub's back. That is a finding, not
+          // a reason to stop looking: throwing here ended the self-check, and
+          // with it the process.
+          issues.push({ kind: 'format', seq: after, message: `the stored receipt at ${row.seq} is not readable` });
+          prev = String(row.hash);
+          tree.append(leafHash(Buffer.from(String(row.body))));
+          continue;
+        }
+        for (const issue of verifyReceipt(receipt, keyring)) {
+          issues.push({ kind: issue.kind, seq: after, message: issue.message });
+        }
+        if (receipt?.prev !== prev) {
+          issues.push({ kind: 'chain', seq: after, message: `chain break at ${row.seq}` });
+        }
+        const computed = entryHash(receipt);
+        if (computed !== row.hash) {
+          issues.push({
+            kind: 'chain',
+            seq: after,
+            message: `stored hash does not match the receipt body at ${row.seq}`,
+          });
+        }
+        prev = computed;
+        tree.append(unhex(computed));
       }
-      const receipt = JSON.parse(row.body);
-      for (const issue of verifyReceipt(receipt, keyring)) {
-        issues.push({ kind: issue.kind, seq: row.seq, message: issue.message });
-      }
-      if (row.seq !== i) {
-        issues.push({ kind: 'sequence', seq: row.seq, message: `expected seq ${i}, stored ${row.seq}` });
-      }
-      if (receipt.prev !== prev) {
-        issues.push({ kind: 'chain', seq: row.seq, message: `chain break at ${row.seq}` });
-      }
-      const computed = entryHash(receipt);
-      if (computed !== row.hash) {
-        issues.push({
-          kind: 'chain',
-          seq: row.seq,
-          message: `stored hash does not match the receipt body at ${row.seq}`,
-        });
-      }
-      prev = computed;
-      tree.append(leafHash(canonicalBytes(receipt)));
+      yield;
     }
 
     const root = hex(tree.root);
-    if (rows.length !== log.size) {
+    if (i !== log.size) {
       issues.push({
         kind: 'chain',
-        message: `log row says ${log.size} entries, ${rows.length} are stored`,
+        message: `log row says ${log.size} entries, ${i} are stored`,
       });
     }
-    if (rows.length > 0 && root !== log.root) {
+    if (i > 0 && root !== log.root) {
       issues.push({ kind: 'chain', message: 'stored root does not match a recomputation' });
     }
 
-    for (const cp of this.checkpoints(orgId, logId, 1000)) {
-      if (cp.body.size > rows.length) {
+    for (const cp of checkpoints) {
+      if (cp.body.size > i) {
         issues.push({
           kind: 'chain',
           message:
-            `a signed checkpoint covers ${cp.body.size} entries but only ${rows.length} ` +
+            `a signed checkpoint covers ${cp.body.size} entries but only ${i} ` +
             `are stored — entries have been removed`,
         });
         continue;
       }
       const ok = verifyConsistency({
         firstSize: cp.body.size,
-        secondSize: rows.length,
+        secondSize: i,
         firstRoot: unhex(cp.body.root),
         secondRoot: tree.root,
-        proof: tree.consistencyProof(cp.body.size, rows.length),
+        proof: tree.consistencyProof(cp.body.size, i),
       });
       if (!ok) {
         issues.push({
@@ -1031,7 +1145,7 @@ export class Store {
       }
     }
 
-    return { ok: issues.length === 0, size: rows.length, root, issues };
+    return { ok: issues.length === 0, size: i, root, issues };
   }
 
   /**
@@ -1211,14 +1325,6 @@ export class Store {
   // ── server identity ───────────────────────────────────────────────────
 
   /**
-   * Look up the public half of any key that may have signed something in this
-   * org's bundles: the hub itself, a witness, or an agent's log key.
-   *
-   * @param {string} orgId
-   * @param {string} kid
-   * @returns {string|null}
-   */
-  /**
    * Keep the key of an outside witness an organisation uses, so the bundles
    * it exports can verify that witness's signatures. A label, not trust:
    * auditors who require witnesses pin keys they obtained elsewhere.
@@ -1235,6 +1341,14 @@ export class Store {
       .run(newId('witness'), orgId, w.kid, w.publicKey, w.name, w.url ?? null, now());
   }
 
+  /**
+   * Look up the public half of any key that may have signed something in this
+   * org's bundles: the hub itself, a witness, or an agent's log key.
+   *
+   * @param {string} orgId
+   * @param {string} kid
+   * @returns {string|null}
+   */
   publicKeyFor(orgId, kid) {
     // Deliberately not filtered by retired_at: a signature made before a
     // rotation is still a valid signature, and a verifier must be able to
@@ -1282,8 +1396,12 @@ export class Store {
    * @param {string} [args.backend]
    */
   recordServerKey(args) {
-    const existing = this.db.prepare('SELECT kid FROM server_keys WHERE kid = ?').get(args.kid);
-    if (existing) return;
+    const existing = this.db.prepare('SELECT kid, role, retired_at FROM server_keys WHERE kid = ?').get(args.kid);
+    if (existing) {
+      // A key put back into service after a rotation is the current one again.
+      if (existing.retired_at && existing.role === args.role) this._makeCurrent(args.kid, args.role);
+      return;
+    }
 
     // A new key for a role retires the old one rather than competing with it,
     // so "which key is current" is never ambiguous.
@@ -1300,6 +1418,38 @@ export class Store {
         args.kid, args.role, args.publicKey, args.privatePem ?? null,
         args.backend ?? (args.privatePem ? 'local' : 'external'), now(),
       );
+  }
+
+  /**
+   * @param {string} kid
+   * @param {string} role
+   * @private
+   */
+  _makeCurrent(kid, role) {
+    transact(this.db, () => {
+      this.db
+        .prepare('UPDATE server_keys SET retired_at = ? WHERE role = ? AND retired_at IS NULL AND kid <> ?')
+        .run(now(), role, kid);
+      this.db.prepare('UPDATE server_keys SET retired_at = NULL WHERE kid = ?').run(kid);
+    });
+  }
+
+  /**
+   * Put this hub's most recent local key for a role back into service.
+   *
+   * @param {string} role
+   * @returns {any | null}  Its row, or null if there never was one.
+   */
+  reviveLocalKey(role) {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM server_keys WHERE role = ? AND private_pem IS NOT NULL
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(role);
+    if (!row) return null;
+    this._makeCurrent(String(row.kid), role);
+    return row;
   }
 
   /**

@@ -80,6 +80,18 @@ export declare function ttyApprover(opts?: {
     };
 }): (req: ApprovalRequest) => Promise<ApprovalOutcome>;
 /**
+ * A call's arguments, laid out for the prompt.
+ *
+ * On one line when they fit, and in full, indented, when they do not. They
+ * used to be cut at 160 characters with an ellipsis: whoever wrote the call
+ * could put the harmless part first, and the person saying yes had no sign of
+ * what they had not been shown.
+ *
+ * @param {unknown} params
+ * @returns {string[]}
+ */
+export declare function argumentLines(params: unknown): string[];
+/**
  * A stream to read and a stream to write over one open descriptor, such as a
  * terminal opened for both: what `ttyApprover`'s `open` returns. The streams
  * take the descriptor over, and it is closed when both are done.

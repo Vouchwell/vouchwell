@@ -10,9 +10,12 @@
  *
  * Failure handling, in order of how often each actually happens:
  *
- *   network error / 5xx   retry with backoff, keep the queue, keep running
+ *   network error / 5xx   retry with backoff, keep the queue, keep running:
+ *                         registering included, so a hub that was down when
+ *                         the agent started gets the backlog when it is back
  *   sequence_gap          the hub is behind or ahead; resync and replay
- *   429                   honour Retry-After
+ *   413                   send less at once
+ *   429                   honour Retry-After, up to a minute
  *   422 receipt_rejected  a receipt the hub will never accept — stop and shout,
  *                         because silently dropping it defeats the point
  */
@@ -32,6 +35,21 @@ export function trimSlashes(s) {
 
 const DEFAULT_FLUSH_MS = 2000;
 const DEFAULT_BATCH = 200;
+/** A batch stops growing here: half of what a hub takes, so one never has to refuse it. */
+const BATCH_CHARS = 4 * 1024 * 1024;
+const LONGEST_WAIT_MS = 60_000;
+
+/**
+ * How long a `Retry-After` header asks to wait: seconds, or a date.
+ *
+ * @param {string | null} header
+ * @returns {number} Milliseconds, from one second to a minute.
+ */
+export function retryAfterMs(header) {
+  const text = String(header ?? '').trim();
+  const ms = /^\d+$/.test(text) ? Number(text) * 1000 : Date.parse(text) - Date.now();
+  return Math.min(Math.max(Number.isFinite(ms) ? ms : 2000, 1000), LONGEST_WAIT_MS);
+}
 
 export class RemoteSink {
   /**
@@ -109,21 +127,40 @@ export class RemoteSink {
       });
 
       if (reg.status === 409 && reg.json?.error?.code === 'log_key_mismatch') {
-        this.fatal = true;
-        this.lastError = new Error(reg.json.error.message);
-        this.onLog(
-          'error',
+        return this._giveUp(
           `the hub has a log named "${this.log}" bound to a different key. ` +
-            `Use a different --log name, or rotate on the hub.`,
+            `Use a different --name, or rotate on the hub.`,
         );
-        return false;
       }
-      if (reg.status !== 200) {
+      if (reg.status === 409 && reg.json?.error?.code === 'log_already_registered') {
+        const slug = reg.json.error.detail?.slug;
+        return this._giveUp(`${reg.json.error.message}${slug ? `: --name ${slug}` : ''}`);
+      }
+      // A key that may not register logs can still push to one that is
+      // registered, which the next request finds out.
+      const mayNotRegister = reg.status === 403;
+      if (reg.status === 401 || (reg.status >= 400 && reg.status < 500 && ![403, 408, 429].includes(reg.status))) {
+        return this._giveUp(`the hub will not take this log: ${reg.json?.error?.message ?? `HTTP ${reg.status}`}`);
+      }
+      if (reg.status !== 200 && !mayNotRegister) {
         throw new Error(`register failed: ${reg.status} ${reg.json?.error?.message ?? reg.text}`);
       }
 
       const head = await this._fetch(`/v1/logs/${encodeURIComponent(this.log)}/head`);
-      if (head.status !== 200) throw new Error(`head failed: ${head.status}`);
+      if (head.status !== 200 && mayNotRegister) {
+        return this._giveUp(`the hub will not take this log: ${reg.json?.error?.message ?? 'HTTP 403'}`);
+      }
+      if (head.status !== 200 || !Number.isInteger(head.json?.size)) throw new Error(`head failed: ${head.status}`);
+
+      // Another process may have written, and shipped, entries this one has
+      // not read yet.
+      this.localLog.refresh?.();
+      if (head.json.size > this.localLog.size) {
+        return this._giveUp(
+          `the hub holds ${head.json.size} receipts for "${this.log}" and this log has only ${this.localLog.size}. ` +
+            'Either entries were removed from this log, or it was restored from an old copy. Find out which before anything else.',
+        );
+      }
 
       this.cursor = head.json.size;
       this.started = true;
@@ -140,19 +177,50 @@ export class RemoteSink {
   }
 
   /**
+   * Stop shipping for good, and say why. The local log is untouched, and a
+   * person has to do something: a silently detached replica would leave them
+   * believing the hub holds an audit trail it does not.
+   *
+   * @param {string} why
+   * @returns {false}
+   * @private
+   */
+  _giveUp(why) {
+    this.fatal = true;
+    this.lastError = new Error(why);
+    this.onLog('error', why);
+    return false;
+  }
+
+  /**
+   * The next receipts to send: as many as fit in a batch by count and by
+   * size, and always at least one.
+   *
+   * @returns {import('@vouchwell/core').Receipt[]}
+   * @private
+   */
+  _nextBatch() {
+    const next = this.localLog.entries.slice(this.cursor, this.cursor + this.batchSize);
+    let chars = 0;
+    const fits = next.findIndex((receipt) => (chars += JSON.stringify(receipt).length) > BATCH_CHARS);
+    return fits === -1 ? next : next.slice(0, Math.max(1, fits));
+  }
+
+  /**
    * Push everything the hub has not confirmed. Safe to call concurrently: a
    * second call while one is in flight returns immediately.
    *
+   * @param {{ deadline?: number }} [opts]  Do not wait on a busy hub past this.
    * @returns {Promise<number>} Receipts accepted in this call.
    */
-  async flush() {
+  async flush(opts = {}) {
     if (this._inFlight || this.fatal || this.stopped) return 0;
     this._inFlight = true;
     let sent = 0;
 
     try {
       while (this.cursor < this.localLog.size) {
-        const slice = this.localLog.entries.slice(this.cursor, this.cursor + this.batchSize);
+        const slice = this._nextBatch();
         if (slice.length === 0) break;
 
         // A stable batch id derived from what is in it, so a retry after a
@@ -165,6 +233,11 @@ export class RemoteSink {
         });
 
         if (res.status === 200) {
+          if (!Number.isInteger(res.json?.size) || res.json.size <= this.cursor) {
+            // Not from a hub (a captive portal, a proxy's own page), or not
+            // progress. Taken as progress it would be asked for again at once.
+            throw new Error('the answer was not one a hub gives');
+          }
           this.cursor = res.json.size;
           this.shipped += res.json.accepted;
           sent += res.json.accepted;
@@ -186,23 +259,36 @@ export class RemoteSink {
           throw new Error(res.json.error.message);
         }
 
+        if (res.status === 413) {
+          if (slice.length === 1) {
+            this._giveUp(
+              `receipt ${slice[0].seq} is larger than the hub accepts. It is safe in the local log; ` +
+                'record commitments only ("previews": "none") to keep receipts small.',
+            );
+            return sent;
+          }
+          this.batchSize = Math.floor(slice.length / 2);
+          continue;
+        }
+
+        if (res.status === 404) {
+          // The hub does not know this log: replaced, or restored to before
+          // it was registered. Register again and carry on from what it has.
+          this.started = false;
+          throw new Error(res.json?.error?.message ?? 'the hub does not know this log');
+        }
+
         if (res.status === 429) {
-          const wait = Number(res.headers.get('retry-after') ?? 2) * 1000;
+          const wait = retryAfterMs(res.headers.get('retry-after'));
+          if (opts.deadline !== undefined && Date.now() + wait > opts.deadline) return sent;
           this.onLog('warn', `hub rate limited; pausing ${wait}ms`);
           await sleep(wait);
           continue;
         }
 
         if (res.status === 422 || res.status === 403 || res.status === 401) {
-          // Not retryable. Keep the receipts locally, stop shipping, and make
-          // sure a human hears about it — a silently detached replica is the
-          // one failure that would leave someone believing they had an audit
-          // trail on the hub when they did not.
-          this.fatal = true;
-          this.lastError = new Error(res.json?.error?.message ?? res.text);
-          this.onLog(
-            'error',
-            `hub refused receipts permanently: ${this.lastError.message}. ` +
+          this._giveUp(
+            `hub refused receipts permanently: ${res.json?.error?.message ?? res.text}. ` +
               `Local log is intact; run \`vw push\` after fixing this.`,
           );
           return sent;
@@ -231,11 +317,16 @@ export class RemoteSink {
     return slice[slice.length - 1].attest.sig.slice(0, 16).replace(/[^A-Za-z0-9]/g, '');
   }
 
-  /** Begin periodic flushing with exponential backoff on failure. */
+  /**
+   * Begin periodic flushing with exponential backoff on failure. A hub that
+   * could not be reached at first is tried again on the same clock.
+   */
   start() {
     const tick = async () => {
+      if (this.stopped || this.fatal) return;
+      if (this.started || (await this.connect())) await this.flush();
+      else this.failures++;
       if (this.stopped) return;
-      await this.flush();
       // Back off to at most a minute, so a long hub outage does not turn into
       // a retry storm the moment it comes back.
       const delay = this.failures === 0
@@ -257,9 +348,14 @@ export class RemoteSink {
   async stop(graceMs = 10_000) {
     clearTimeout(this._timer);
     const deadline = Date.now() + graceMs;
-    while (this.cursor < this.localLog.size && Date.now() < deadline && !this.fatal) {
+    // A flush already under way finishes first; one asked for now would
+    // return at once with nothing sent.
+    while (this._inFlight && Date.now() < deadline) await sleep(20);
+    // The last chance for a hub that was down when this began.
+    if (!this.started && !this.fatal && this.localLog.size > 0) await this.connect();
+    while (this.started && this.cursor < this.localLog.size && Date.now() < deadline && !this.fatal) {
       const before = this.cursor;
-      await this.flush();
+      await this.flush({ deadline });
       if (this.cursor === before) break;
     }
     this.stopped = true;
@@ -296,6 +392,12 @@ export class RemoteSink {
  * escalation that cannot be resolved — hub unreachable, nobody answered before
  * the deadline — is a denial, never a default approval.
  *
+ * A failed poll is not that. The request is still in the inbox, and someone
+ * may be reading it: giving up on one dropped connection denied the call and
+ * left them approving something that had already been refused. Polling goes on
+ * until the deadline, and the hub is told the deadline, so the request leaves
+ * the inbox when the agent stops waiting for it.
+ *
  * @param {object} opts
  * @param {string} opts.url
  * @param {string} opts.token
@@ -309,6 +411,7 @@ export function hubApprover(opts) {
 
   return async (req) => {
     const headers = { authorization: `Bearer ${opts.token}`, 'content-type': 'application/json' };
+    const deadline = Date.now() + timeoutMs;
     try {
       const created = await fetch(`${base}/v1/approvals`, {
         redirect: 'error',
@@ -323,6 +426,7 @@ export function hubApprover(opts) {
           principal: req.actor.principal,
           agent: req.actor.agent,
           session: req.actor.session,
+          expiresInSeconds: Math.ceil(timeoutMs / 1000),
         }),
         signal: AbortSignal.timeout(15_000),
       });
@@ -334,7 +438,6 @@ export function hubApprover(opts) {
         };
       }
       const { id } = await created.json();
-      const deadline = Date.now() + timeoutMs;
 
       // Long-poll in hops rather than a tight poll, so the hub can wake us the
       // instant someone clicks. Each hop is capped by the time actually left:
@@ -343,13 +446,27 @@ export function hubApprover(opts) {
       while (Date.now() < deadline) {
         const remaining = Math.max(1, Math.ceil((deadline - Date.now()) / 1000));
         const hop = Math.min(30, remaining);
-        const res = await fetch(`${base}/v1/approvals/${id}?wait=${hop}`, {
-          redirect: 'error',
-          headers,
-          signal: AbortSignal.timeout((hop + 10) * 1000),
-        });
-        if (!res.ok) break;
-        const state = await res.json();
+        let state;
+        try {
+          const res = await fetch(`${base}/v1/approvals/${id}?wait=${hop}`, {
+            redirect: 'error',
+            headers,
+            signal: AbortSignal.timeout((hop + 10) * 1000),
+          });
+          if (res.status >= 400 && res.status < 500 && ![408, 429].includes(res.status)) {
+            // Asking again will not change this one.
+            return {
+              approved: false,
+              by: 'policy:approver-error',
+              note: `the approvals service would not say how it was decided: HTTP ${res.status}`,
+            };
+          }
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          state = await res.json();
+        } catch {
+          await sleep(Math.min(1000, Math.max(0, deadline - Date.now())));
+          continue;
+        }
         if (state.status === 'approved') {
           return { approved: true, by: state.decidedBy ?? 'hub', note: state.note || 'approved in the console' };
         }

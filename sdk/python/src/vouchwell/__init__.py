@@ -8,7 +8,7 @@ and bundles written by the JavaScript side open and verify here.
 __version__ = "0.8.5"
 
 from .canonical import canonical_bytes, canonicalize
-from .checkpoint import build_checkpoint, checkpoint_digest, cosign, sign_checkpoint, verify_checkpoint
+from .checkpoint import build_checkpoint, checkpoint_body_problem, checkpoint_digest, cosign, sign_checkpoint, verify_checkpoint
 from .keys import Identity, generate_identity, identity_from_pem, identity_from_public_key, key_id_for, sign, verify
 from .log import ProofLog, verify_bundle
 from .merkle import (
@@ -51,6 +51,7 @@ __all__ = [
     "build_receipt",
     "canonical_bytes",
     "canonicalize",
+    "checkpoint_body_problem",
     "checkpoint_digest",
     "consistency_proof",
     "cosign",

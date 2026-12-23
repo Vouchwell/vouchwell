@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -65,15 +66,45 @@ def _request(method: str, url: str, token: str, body: Any = None, timeout: float
     req.add_header("accept", "application/json")
     if data is not None:
         req.add_header("content-type", "application/json")
-    try:
-        with _opener.open(req, timeout=timeout) as res:  # noqa: S310  (URL checked above)
-            return res.status, json.loads(res.read() or b"null")
-    except urllib.error.HTTPError as err:
+    for attempt in range(6):
         try:
-            payload = json.loads(err.read() or b"null")
-        except ValueError:
-            payload = None
-        return err.code, payload
+            with _opener.open(req, timeout=timeout) as res:  # noqa: S310  (URL checked above)
+                return res.status, json.loads(res.read() or b"null")
+        except urllib.error.HTTPError as err:
+            if err.code == 429 and attempt < 5:
+                err.close()
+                time.sleep(_retry_after(err.headers.get("retry-after")))
+                continue
+            try:
+                payload = json.loads(err.read() or b"null")
+            except ValueError:
+                payload = None
+            return err.code, payload
+    raise AssertionError("unreachable")
+
+
+def _retry_after(header: Optional[str]) -> float:
+    """Seconds a busy hub asks to wait, from one to sixty."""
+    try:
+        return min(max(float(header or 2), 1.0), 60.0)
+    except ValueError:  # a date; hubs send seconds
+        return 2.0
+
+
+#: A batch stops growing here: half of what a hub takes, so it never has to refuse one.
+_BATCH_CHARS = 4 * 1024 * 1024
+
+
+def _next_batch(entries: list[dict], cursor: int, limit: int) -> list[dict]:
+    """The next receipts to send: what fits by count and by size, at least one."""
+    batch: list[dict] = []
+    chars = 0
+    for receipt in entries[cursor : cursor + limit]:
+        chars += len(json.dumps(receipt))
+        if batch and chars > _BATCH_CHARS:
+            break
+        batch.append(receipt)
+    return batch
 
 
 def _error(status: int, payload: Any) -> HubError:
@@ -98,6 +129,7 @@ def push(
     it afterwards.
     """
     base = _check_url(url, allow_insecure)
+    log.refresh()
     slug = name or log.log_id
     status, payload = _request(
         "POST",
@@ -118,7 +150,7 @@ def push(
 
     sent = 0
     while cursor < log.size:
-        batch = log.entries[cursor : cursor + batch_size]
+        batch = _next_batch(log.entries, cursor, batch_size)
         digest = hashlib.sha256("".join(r["attest"]["sig"] for r in batch).encode()).hexdigest()[:16]
         status, res = _request(
             "POST",
@@ -127,8 +159,13 @@ def push(
             {"receipts": batch, "batchId": f"b_{slug}_{batch[0]['seq']}_{len(batch)}_{digest}"},
             timeout,
         )
+        if status == 413 and len(batch) > 1:
+            batch_size = len(batch) // 2
+            continue
         if status != 200:
             raise _error(status, res)
+        if int(res["size"]) <= cursor:
+            raise HubError(status, "no_progress", "the answer was not one a hub gives")
         sent += int(res["size"]) - cursor
         cursor = int(res["size"])
     return {"sent": sent, "hub_size": cursor}

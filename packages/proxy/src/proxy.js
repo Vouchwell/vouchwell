@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
-import { LineFramer, encode, isRequest, isResponse, toolRefusal } from './jsonrpc.js';
+import { LineFramer, encode, isRequest, isResponse, isToolCall, toolRefusal } from './jsonrpc.js';
 import { History, redact, entryHash, globMatch } from '@vouchwell/core';
 
 /**
@@ -18,6 +18,10 @@ import { History, redact, entryHash, globMatch } from '@vouchwell/core';
  * Everything that is not a `tools/call` is forwarded untouched. That matters
  * more than it sounds: MCP gains methods faster than any proxy can track, and
  * a proxy that only forwards what it recognises breaks on the next release.
+ *
+ * The one thing not forwarded is what this proxy cannot read. A line that is
+ * not JSON here may still be JSON to the server (Python's parser takes `NaN`),
+ * and could be a tool call nobody checked.
  */
 
 // Stamped into every receipt's actor.runtime, so it must name the version that
@@ -108,6 +112,29 @@ export function extractMetricsChecked(config, target, params) {
     }
   }
   return { metrics, unreadable };
+}
+
+/**
+ * Refuse a metrics config that names no argument to read, before the first
+ * call it would have failed on.
+ *
+ * @param {unknown} config
+ */
+export function validateMetrics(config) {
+  if (config === undefined || config === null) return;
+  if (typeof config !== 'object' || Array.isArray(config)) throw new Error('metrics must be an object of tool pattern to metrics');
+  for (const [pattern, spec] of Object.entries(config)) {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw new Error(`metrics for "${pattern}" must be an object of metric name to argument`);
+    for (const [name, rule] of Object.entries(spec)) {
+      const from = typeof rule === 'string' ? rule : rule?.from;
+      if (typeof from !== 'string' || !from.startsWith('params.')) {
+        throw new Error(`metric "${name}" for "${pattern}" must say which argument to read, like "params.amount"`);
+      }
+      if (typeof rule === 'object' && rule.scale !== undefined && !Number.isFinite(rule.scale)) {
+        throw new Error(`metric "${name}" for "${pattern}": scale must be a number`);
+      }
+    }
+  }
 }
 
 /**
@@ -285,6 +312,7 @@ export class McpProxy extends EventEmitter {
   /** @param {ProxyOptions} opts */
   constructor(opts) {
     super();
+    validateMetrics(opts.metrics);
     this.opts = opts;
     this.log = opts.log;
     this.policy = opts.policy;
@@ -300,6 +328,40 @@ export class McpProxy extends EventEmitter {
     /** What the MCP client said it is when it initialized; see `clientIdentity`. */
     this.client = undefined;
     this.stats = { forwarded: 0, denied: 0, escalated: 0, approved: 0, errors: 0, wouldDeny: 0, wouldEscalate: 0 };
+  }
+
+  /**
+   * Something went wrong here, rather than being refused. Told to whoever
+   * listens for `error`, and to stderr when nobody does: an EventEmitter
+   * throws an `error` nobody handles, which ended the proxy, and the agent's
+   * session with it, over one receipt that could not be written.
+   *
+   * @param {Error} err
+   * @private
+   */
+  _problem(err) {
+    this.stats.errors++;
+    if (this.listenerCount('error') > 0) this.emit('error', err);
+    else (this.opts.stderr ?? process.stderr).write(`vouchwell: ${err.message}\n`);
+  }
+
+  /**
+   * Record a tool call this proxy refuses for how it was sent, whatever the
+   * policy says of the tool.
+   *
+   * @param {any} message
+   * @param {string} rule
+   * @param {string} reason
+   * @returns {import('@vouchwell/core').Receipt}
+   * @private
+   */
+  _refuse(message, rule, reason) {
+    const target = this._qualify(String(message.params?.name ?? 'unknown'));
+    const decision = { outcome: /** @type {const} */ ('deny'), rules: [rule], reason, policy: this.policy.hash };
+    this.stats.denied++;
+    const receipt = this._record({ target, params: message.params?.arguments ?? {}, actor: this._actor(), decision, result: null });
+    this.emit('denied', { target, decision, receipt });
+    return receipt;
   }
 
   /**
@@ -319,24 +381,20 @@ export class McpProxy extends EventEmitter {
    * @private
    */
   _handleBatch(batch, child, stdout) {
-    if (!batch.some((m) => isRequest(m) && m.method === 'tools/call')) {
+    if (!batch.flat(Infinity).some(isToolCall)) {
       child.stdin.write(encode(batch));
       return;
     }
     const reason = 'tools/call inside a JSON-RPC batch is refused: send each tool call on its own, so it can be checked against policy and recorded';
     const replies = [];
-    for (const m of batch) {
-      if (!isRequest(m)) continue; // notifications get no answer
-      if (m.method !== 'tools/call') {
-        replies.push({ jsonrpc: '2.0', id: m.id, error: { code: -32600, message: `Vouchwell: ${reason}` } });
+    for (const m of batch.flat(Infinity)) {
+      if (!isToolCall(m)) {
+        // Notifications get no answer.
+        if (isRequest(m)) replies.push({ jsonrpc: '2.0', id: m.id, error: { code: -32600, message: `Vouchwell: ${reason}` } });
         continue;
       }
-      const target = this._qualify(m.params?.name ?? 'unknown');
-      const decision = { outcome: /** @type {const} */ ('deny'), rules: ['proxy.batch'], reason, policy: this.policy.hash };
-      this.stats.denied++;
-      const receipt = this._record({ target, params: m.params?.arguments ?? {}, actor: this._actor(), decision, result: null });
-      this.emit('denied', { target, decision, receipt });
-      replies.push(toolRefusal(m.id, `Blocked by Vouchwell. ${reason}.\nThis refusal is recorded as receipt ${receipt.seq} in log ${receipt.log}.`));
+      const receipt = this._refuse(m, 'proxy.batch', reason);
+      if (isRequest(m)) replies.push(toolRefusal(m.id, `Blocked by Vouchwell. ${reason}.\nThis refusal is recorded as receipt ${receipt.seq} in log ${receipt.log}.`));
     }
     if (replies.length) stdout.write(encode(replies));
   }
@@ -386,16 +444,19 @@ export class McpProxy extends EventEmitter {
     const fromClient = new LineFramer();
     const fromServer = new LineFramer();
 
-    stdin.on('data', (chunk) => {
-      for (const { message, raw, error } of fromClient.push(chunk)) {
+    /** @param {ReturnType<LineFramer['push']>} lines */
+    const receive = (lines) => {
+      for (const { message, error } of lines) {
         if (error) {
-          // Not ours to repair: hand it upstream and let the server object.
-          child.stdin.write(raw + '\n');
+          // Not passed on. "Not JSON" is this parser's opinion: another takes
+          // `NaN`, or a byte-order mark, and what it then reads could be a
+          // tool call with no decision and no receipt.
+          this._problem(new Error(`a line from the client is not JSON, and was not passed on: ${error.message}`));
+          stdout.write(encode({ jsonrpc: '2.0', id: null, error: { code: -32700, message: `Vouchwell: parse error: ${error.message}` } }));
           continue;
         }
         this._handleClientMessage(message, child, stdout).catch((err) => {
-          this.stats.errors++;
-          this.emit('error', err);
+          this._problem(err);
           if (isRequest(message)) {
             stdout.write(
               encode(toolRefusal(/** @type {any} */ (message).id, `Vouchwell internal error: ${err.message}`)),
@@ -403,33 +464,58 @@ export class McpProxy extends EventEmitter {
           }
         });
       }
-    });
-
-    child.stdout.on('data', (chunk) => {
-      for (const { message, raw, error } of fromServer.push(chunk)) {
-        if (error) {
-          stdout.write(raw + '\n');
-          continue;
-        }
-        this._handleServerMessage(message, stdout);
+    };
+    /** @param {ReturnType<LineFramer['push']>} lines */
+    const answer = (lines) => {
+      for (const { message, raw, error } of lines) {
+        if (error) stdout.write(raw + '\n');
+        else this._handleServerMessage(message, stdout);
       }
-    });
+    };
+
+    stdin.on('data', (chunk) => receive(fromClient.push(chunk)));
+    child.stdout.on('data', (chunk) => answer(fromServer.push(chunk)));
+
+    // Either side can go away mid-write. The server's exit and the client's
+    // end of input are each handled below; the broken pipe that comes with
+    // them is not news, and unhandled it would end this process before the
+    // calls still out could be recorded as unfinished.
+    child.stdin.on('error', () => {});
+    stdout.on('error', () => child.stdin.end());
 
     // The upstream server's logs are its own; pass them through untouched so
     // debugging the wrapped server still works.
     child.stderr.on('data', (chunk) => stderr.write(chunk));
 
-    stdin.on('end', () => child.stdin.end());
+    stdin.on('end', () => {
+      receive(fromClient.end());
+      child.stdin.end();
+    });
 
     return new Promise((resolve) => {
-      child.on('exit', (code) => {
-        this.emit('exit', code ?? 0);
-        resolve(code ?? 0);
-      });
+      let over = false;
+      const finish = (/** @type {number} */ code) => {
+        if (over) return;
+        over = true;
+        answer(fromServer.end());
+        // Let go of both ends. Still reading its own input, this process
+        // stayed up after the server had gone, and the client went on
+        // waiting for a server that was not there.
+        child.stdout.destroy();
+        child.stderr.destroy();
+        stdin.pause();
+        this.emit('exit', code);
+        resolve(code);
+      };
+      // `close`, not `exit`: a server can exit with its last answers still in
+      // the pipe, and those would be lost and their calls called unfinished.
+      // A grandchild can hold the pipe open after that, so not for ever.
+      child.on('close', (code) => finish(code ?? 0));
+      child.on('exit', (code) => setTimeout(finish, 2000, code ?? 0).unref?.());
       child.on('error', (err) => {
         stderr.write(`vouchwell: could not start "${this.opts.command}": ${err.message}\n`);
-        this.emit('error', err);
-        resolve(127);
+        if (this.listenerCount('error') > 0) this.emit('error', err);
+        finish(127);
       });
     });
   }
@@ -445,8 +531,24 @@ export class McpProxy extends EventEmitter {
       this.client = clientIdentity(message.params?.clientInfo);
     }
     if (Array.isArray(message)) return this._handleBatch(message, child, stdout);
-    if (!isRequest(message) || message.method !== 'tools/call') {
+    if (!isToolCall(message)) {
       child.stdin.write(encode(message));
+      return;
+    }
+    if (!isRequest(message)) {
+      // No id to answer to, so it cannot be told it was refused, and a server
+      // that ran it could not say what happened.
+      this._refuse(message, 'proxy.no-id', 'tools/call without a request id is refused: its result could not be reported or recorded');
+      if ('id' in message) {
+        stdout.write(encode({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Vouchwell: tools/call needs a request id' } }));
+      }
+      return;
+    }
+    if (this._pending.has(message.id)) {
+      // Two calls under one id get one record between them, and whichever
+      // answer comes first would be recorded as the other's.
+      const receipt = this._refuse(message, 'proxy.duplicate-id', `a tools/call with id ${JSON.stringify(message.id)} is already waiting for its answer`);
+      stdout.write(encode(toolRefusal(message.id, `Blocked by Vouchwell. ${receipt.decision.reason}.`)));
       return;
     }
 
@@ -509,6 +611,17 @@ export class McpProxy extends EventEmitter {
           declined: { by: verdict.by, at: new Date().toISOString(), ...(verdict.note ? { note: verdict.note } : {}) },
         };
       }
+    }
+
+    if (decision.outcome === 'allow' && !child.stdin.writable) {
+      // The server went away, or the client did, while a person was deciding.
+      // An intent would say this was sent.
+      decision = {
+        ...decision,
+        outcome: 'deny',
+        rules: [...decision.rules, 'proxy.closed'],
+        reason: `${decision.reason} — not sent: the connection to the tool server had closed`,
+      };
     }
 
     if (decision.outcome !== 'allow') {
@@ -609,22 +722,28 @@ export class McpProxy extends EventEmitter {
       this._pending.delete(message.id);
 
       const failed = Boolean(message.error) || message.result?.isError === true;
-      const receipt = this._record({
-        ...call,
-        // Metrics are deliberately omitted here: they were already committed
-        // by the intent receipt, and counting them twice would halve every
-        // budget.
-        metrics: undefined,
-        phase: 'outcome',
-        ref: call.intentHash,
-        result: {
-          status: failed ? 'error' : 'ok',
-          code: message.error?.code !== undefined ? String(message.error.code) : undefined,
-          latencyMs: Date.now() - call.startedAt,
-          payload: message.error ?? message.result,
-        },
-      });
-      this.emit('recorded', { target: call.target, receipt });
+      try {
+        const receipt = this._record({
+          ...call,
+          // Metrics are deliberately omitted here: they were already committed
+          // by the intent receipt, and counting them twice would halve every
+          // budget.
+          metrics: undefined,
+          phase: 'outcome',
+          ref: call.intentHash,
+          result: {
+            status: failed ? 'error' : 'ok',
+            code: message.error?.code !== undefined ? String(message.error.code) : undefined,
+            latencyMs: Date.now() - call.startedAt,
+            payload: message.error ?? message.result,
+          },
+        });
+        this.emit('recorded', { target: call.target, receipt });
+      } catch (err) {
+        // The call has happened, and its intent is on record. Keeping the
+        // answer from the agent would only have it try again.
+        this._problem(new Error(`${call.target} ran, but its result could not be recorded: ${/** @type {Error} */ (err).message}`));
+      }
     }
     stdout.write(encode(message));
   }

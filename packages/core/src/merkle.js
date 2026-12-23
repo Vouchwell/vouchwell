@@ -59,65 +59,35 @@ export function merkleRoot(leaves) {
 }
 
 /**
- * An append-only tree that keeps the root cheap to maintain.
+ * An append-only tree that keeps roots and proofs cheap.
  *
- * Internally this is a binary counter of complete subtrees: appending a leaf
- * pushes a size-1 subtree and merges equal-sized neighbours, so an append is
- * O(log n) rather than the O(n) a full recomputation would cost. The root is
- * the right-to-left fold of that stack, which is exactly RFC 6962's
- * "split at the largest power of two" decomposition read from the other end.
+ * It holds the hash of every *complete* subtree: `_nodes[d][i]` covers leaves
+ * `i·2^d` up to `(i+1)·2^d`. An append adds a leaf and whichever subtrees it
+ * completes, one hash each and one per append on average, and nothing already
+ * there ever changes.
+ *
+ * That is enough for everything. RFC 6962 splits a range of leaves at the
+ * largest power of two inside it, so the left half is always one of these
+ * complete subtrees, already hashed, and only the right edge is left to fold:
+ * at most log₂(n) hashes, for the tree at any size it has ever had. Working
+ * from the leaves instead costs the whole tree each time. Checking a log
+ * against its own checkpoints does it once per checkpoint: 100 of them over
+ * 20,000 entries took three seconds, and now takes a few milliseconds.
  */
 export class MerkleTree {
   /** @param {Buffer[]} [leaves] Existing leaf hashes, oldest first. */
   constructor(leaves = []) {
     /** @type {Buffer[]} */
     this.leaves = [];
-    /** @type {{ size: number, hash: Buffer }[]} */
-    this._stack = [];
+    /** Complete subtrees by height; `_nodes[0]` is `leaves`. @type {Buffer[][]} */
+    this._nodes = [this.leaves];
     /**
-     * Cached level structure, built on demand for proof generation.
-     * `_levels[0]` is the leaves; each subsequent level pairs adjacent nodes
-     * and promotes an unpaired last node. Invalidated on append.
-     * @type {Buffer[][]|null}
+     * Folds of the right edge at the current size, by where they start. Every
+     * proof against the current root needs some of the same few.
+     * @type {Map<number, Buffer>}
      */
-    this._levels = null;
+    this._edge = new Map();
     for (const l of leaves) this.append(l);
-  }
-
-  /**
-   * Build the level structure, so an inclusion proof is a walk up the tree
-   * rather than a recomputation of it.
-   *
-   * The naive recursive PATH is O(n) per proof because it rebuilds every
-   * subtree root it passes. That is invisible on a toy log and quadratic on a
-   * real one: generating proofs for all n entries of an export costs O(n²),
-   * which measured at 41 seconds for 4,000 receipts and would be hours for a
-   * hundred thousand. One O(n) build amortised across every proof turns each
-   * one into O(log n).
-   *
-   * Pairing adjacent nodes and promoting the odd one out is exactly RFC 6962's
-   * "split at the largest power of two" decomposition, read bottom-up.
-   *
-   * @returns {Buffer[][]}
-   */
-  _buildLevels() {
-    if (this._levels) return this._levels;
-
-    /** @type {Buffer[][]} */
-    const levels = [this.leaves.slice()];
-    while (levels[levels.length - 1].length > 1) {
-      const below = levels[levels.length - 1];
-      /** @type {Buffer[]} */
-      const above = [];
-      for (let i = 0; i < below.length; i += 2) {
-        // An unpaired final node rises unchanged; it pairs at a higher level.
-        above.push(i + 1 < below.length ? nodeHash(below[i], below[i + 1]) : below[i]);
-      }
-      levels.push(above);
-    }
-
-    this._levels = levels;
-    return levels;
   }
 
   /** @returns {number} */
@@ -130,29 +100,47 @@ export class MerkleTree {
    * @returns {number} The index the leaf was stored at.
    */
   append(hash) {
+    const at = this.leaves.length;
     this.leaves.push(hash);
-    this._levels = null;
-    this._stack.push({ size: 1, hash });
-    while (this._stack.length > 1) {
-      const right = this._stack[this._stack.length - 1];
-      const left = this._stack[this._stack.length - 2];
-      if (left.size !== right.size) break;
-      this._stack.splice(-2, 2, {
-        size: left.size + right.size,
-        hash: nodeHash(left.hash, right.hash),
-      });
+    this._edge.clear();
+    // An odd index completes a pair, whose parent may complete one in turn.
+    let i = at;
+    for (let d = 0; (i & 1) === 1; d++) {
+      const level = this._nodes[d];
+      if (this._nodes.length === d + 1) this._nodes.push([]);
+      this._nodes[d + 1].push(nodeHash(level[i - 1], level[i]));
+      i >>>= 1;
     }
-    return this.leaves.length - 1;
+    return at;
+  }
+
+  /**
+   * The root over leaves `lo` up to `hi`, where the range is one RFC 6962's
+   * splitting produces: `lo` a multiple of the power of two it splits at.
+   *
+   * @param {number} lo
+   * @param {number} hi
+   * @returns {Buffer}
+   * @private
+   */
+  _range(lo, hi) {
+    const n = hi - lo;
+    if ((n & (n - 1)) === 0) {
+      const d = 31 - Math.clz32(n);
+      return this._nodes[d][lo / n];
+    }
+    const edge = hi === this.leaves.length;
+    const kept = edge ? this._edge.get(lo) : undefined;
+    if (kept) return kept;
+    const k = splitPoint(n);
+    const hash = nodeHash(this._range(lo, lo + k), this._range(lo + k, hi));
+    if (edge) this._edge.set(lo, hash);
+    return hash;
   }
 
   /** @returns {Buffer} */
   get root() {
-    if (this._stack.length === 0) return EMPTY_ROOT;
-    let acc = this._stack[this._stack.length - 1].hash;
-    for (let i = this._stack.length - 2; i >= 0; i--) {
-      acc = nodeHash(this._stack[i].hash, acc);
-    }
-    return acc;
+    return this.leaves.length === 0 ? EMPTY_ROOT : this._range(0, this.leaves.length);
   }
 
   /**
@@ -163,51 +151,79 @@ export class MerkleTree {
    * @returns {Buffer}
    */
   rootAt(size) {
-    if (size < 0 || size > this.leaves.length) {
+    if (!Number.isInteger(size) || size < 0 || size > this.leaves.length) {
       throw new RangeError(`size ${size} out of range for tree of ${this.leaves.length}`);
     }
-    return merkleRoot(this.leaves.slice(0, size));
+    return size === 0 ? EMPTY_ROOT : this._range(0, size);
   }
 
   /**
+   * PATH(m, D[n]) from RFC 6962 §2.1.1.
+   *
    * @param {number} index
    * @param {number} [treeSize]  Defaults to the current size.
    * @returns {Buffer[]}
    */
   inclusionProof(index, treeSize = this.leaves.length) {
-    // The fast path covers the overwhelmingly common case: a proof against the
-    // tree as it stands now. A proof against a historical size still needs the
-    // recursive form, which is fine — that is a rare, one-off request.
-    if (treeSize !== this.leaves.length) {
-      return inclusionProof(this.leaves.slice(0, treeSize), index);
+    if (!Number.isInteger(treeSize) || treeSize > this.leaves.length) {
+      throw new RangeError(`size ${treeSize} out of range for tree of ${this.leaves.length}`);
     }
-    if (!Number.isInteger(index) || index < 0 || index >= this.leaves.length) {
-      throw new RangeError(`leaf index ${index} out of range for ${this.leaves.length} leaves`);
+    if (!Number.isInteger(index) || index < 0 || index >= treeSize) {
+      throw new RangeError(`leaf index ${index} out of range for ${treeSize} leaves`);
     }
-
-    const levels = this._buildLevels();
     /** @type {Buffer[]} */
     const proof = [];
-    let i = index;
-
-    for (let depth = 0; depth < levels.length - 1; depth++) {
-      const level = levels[depth];
-      const sibling = i ^ 1;
-      // No sibling means this node was promoted unchanged; nothing to prove
-      // at this level, and the index simply rises.
-      if (sibling < level.length) proof.push(level[sibling]);
-      i >>>= 1;
+    let lo = 0;
+    let hi = treeSize;
+    while (hi - lo > 1) {
+      const mid = lo + splitPoint(hi - lo);
+      if (index < mid) {
+        proof.push(this._range(mid, hi));
+        hi = mid;
+      } else {
+        proof.push(this._range(lo, mid));
+        lo = mid;
+      }
     }
-    return proof;
+    // Walked from the root down; a proof is read from the leaf up.
+    return proof.reverse();
   }
 
   /**
+   * PROOF(m, D[n]) from RFC 6962 §2.1.2.
+   *
    * @param {number} fromSize
    * @param {number} [toSize]  Defaults to the current size.
    * @returns {Buffer[]}
    */
   consistencyProof(fromSize, toSize = this.leaves.length) {
-    return consistencyProof(this.leaves.slice(0, toSize), fromSize);
+    if (!Number.isInteger(toSize) || toSize < 0 || toSize > this.leaves.length) {
+      throw new RangeError(`size ${toSize} out of range for tree of ${this.leaves.length}`);
+    }
+    if (!Number.isInteger(fromSize) || fromSize < 0 || fromSize > toSize) {
+      throw new RangeError(`fromSize ${fromSize} out of range for ${toSize} leaves`);
+    }
+    if (fromSize === 0 || fromSize === toSize) return [];
+    /** @type {Buffer[]} */
+    const proof = [];
+    let lo = 0;
+    let hi = toSize;
+    // The old tree's own root is not sent while it is still a subtree of the
+    // range being walked: whoever checks this already has it.
+    let sendLast = false;
+    while (fromSize !== hi) {
+      const mid = lo + splitPoint(hi - lo);
+      if (fromSize <= mid) {
+        proof.push(this._range(mid, hi));
+        hi = mid;
+      } else {
+        proof.push(this._range(lo, mid));
+        lo = mid;
+        sendLast = true;
+      }
+    }
+    if (sendLast) proof.push(this._range(lo, hi));
+    return proof.reverse();
   }
 }
 
