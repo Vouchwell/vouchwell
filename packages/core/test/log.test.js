@@ -721,4 +721,10 @@ test('a pinned log key: only the key you brought counts as the log', () => {
 
   // Pinning nothing is a mistake, not "trust anything".
   assert.equal(verifyBundle(bundle, { trustedLogKeys: {} }).ok, false);
+
+  // Nor does an empty bundle put in the log's place meet the pin: no signature
+  // on it is wrong only because there is none.
+  const empty = JSON.parse(JSON.stringify(ProofLog.create(tmpdir()).bundle()));
+  assert.equal(verifyBundle(empty).ok, true);
+  assert.match(verifyBundle(empty, { trustedLogKeys: { [kid]: publicKey } }).issues.join(), /nothing in this bundle is signed/);
 });

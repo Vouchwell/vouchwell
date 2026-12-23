@@ -781,6 +781,9 @@ function verifyBundleUnchecked(bundle, opts = {}) {
         if (sig?.role === 'log' && typeof sig.kid === 'string') signers.add(sig.kid);
       }
     }
+    // No signature at all is not "every signature was the right one": an empty
+    // bundle left in place of a log would otherwise meet any pin.
+    if (signers.size === 0) issues.push('nothing in this bundle is signed by the log, so nothing shows whose history it is');
     for (const kid of [...signers].sort()) {
       const pub = Object.prototype.hasOwnProperty.call(keyring, kid) ? keyring[kid] : undefined;
       if (typeof pub !== 'string' || !pinned.has(pub)) {

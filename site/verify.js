@@ -553,6 +553,8 @@ async function verifyBundleUnchecked(bundle, opts = {}) {
         if (sig?.role === 'log' && typeof sig.kid === 'string') signers.add(sig.kid);
       }
     }
+    // An empty bundle in place of a log must not meet a pin by default.
+    if (signers.size === 0) issues.push('nothing in this bundle is signed by the log, so nothing shows whose history it is');
     for (const kid of [...signers].sort()) {
       if (!has(keyring, kid) || !pinned.has(keyring[kid])) {
         issues.push(`signed with key ${kid}, which is not a log key you pinned — this may be someone else's history`);

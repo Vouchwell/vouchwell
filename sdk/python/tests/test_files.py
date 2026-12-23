@@ -218,3 +218,7 @@ def test_the_logs_own_key_can_be_pinned(tmp_path):
     assert verify_bundle(log.bundle(), trusted_log_keys={"any name": key})["ok"] is True
     for bad in ({log.identity.kid: stranger}, {}, [key]):
         assert verify_bundle(log.bundle(), trusted_log_keys=bad)["ok"] is False
+    # Nothing signed is not a pin met.
+    empty = ProofLog.create(tmp_path / "empty").bundle()
+    assert verify_bundle(empty)["ok"] is True
+    assert verify_bundle(empty, trusted_log_keys={"any name": key})["ok"] is False

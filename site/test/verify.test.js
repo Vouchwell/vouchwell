@@ -351,6 +351,10 @@ test('pinning the log\'s own key gives the same verdict in both', async () => {
   for (const [trustedLogKeys, ok] of cases) {
     assert.equal((await agree(SAMPLE, { trustedLogKeys }, JSON.stringify(trustedLogKeys))).c.ok, ok);
   }
+  // Nothing signed is not a pin met.
+  const empty = JSON.parse(JSON.stringify(ProofLog.create(fs.mkdtempSync(path.join(os.tmpdir(), 'vw-site-'))).bundle()));
+  assert.equal((await agree(empty, {}, 'empty')).c.ok, true);
+  assert.equal((await agree(empty, { trustedLogKeys: { k: key } }, 'empty, pinned')).c.ok, false);
 });
 
 test('removing a witness only matters once a policy demands one', async () => {

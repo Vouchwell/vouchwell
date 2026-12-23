@@ -436,9 +436,9 @@ def _items(v: Any, what: str) -> list:
     return v
 
 
-def _unpinned_signers(bundle: dict, keyring: dict, trusted: Any) -> list[str]:
-    """Key ids the log signed with that are not a key the verifier brought.
-    Compared by public key: a key id is only a name for one."""
+def _pin_problems(bundle: dict, keyring: dict, trusted: Any) -> list[str]:
+    """What is wrong with who signed this, given the log keys the verifier
+    brought. Compared by public key: a key id is only a name for one."""
     pinned = {k for k in trusted.values() if isinstance(k, str) and k}
     signers = set()
     for entry in _items(bundle.get("entries"), "entries"):
@@ -450,7 +450,14 @@ def _unpinned_signers(bundle: dict, keyring: dict, trusted: Any) -> list[str]:
         for sig in (cp.get("sigs") if isinstance(cp, dict) and isinstance(cp.get("sigs"), list) else []):
             if isinstance(sig, dict) and sig.get("role") == "log" and isinstance(sig.get("kid"), str):
                 signers.add(sig["kid"])
-    return [kid for kid in sorted(signers) if keyring.get(kid) not in pinned]
+    if not signers:
+        # An empty bundle in place of a log must not meet a pin by default.
+        return ["nothing in this bundle is signed by the log, so nothing shows whose history it is"]
+    return [
+        f"signed with key {kid}, which is not a log key you pinned: this may be someone else's history"
+        for kid in sorted(signers)
+        if keyring.get(kid) not in pinned
+    ]
 
 
 def _verify_bundle(
@@ -465,10 +472,7 @@ def _verify_bundle(
     if trusted_log_keys is not None:
         if not isinstance(trusted_log_keys, dict) or not any(isinstance(k, str) and k for k in trusted_log_keys.values()):
             return {"ok": False, "issues": ["trusted_log_keys was given but names no key"], "warnings": [], "checked": 0}
-        issues.extend(
-            f"signed with key {kid}, which is not a log key you pinned: this may be someone else's history"
-            for kid in _unpinned_signers(bundle, keyring, trusted_log_keys)
-        )
+        issues.extend(_pin_problems(bundle, keyring, trusted_log_keys))
     try:
         root = from_hex(bundle.get("root"))
     except (ValueError, TypeError):
